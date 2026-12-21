@@ -542,16 +542,13 @@ final class WindowCatalog {
                 // own key/main window still names the previous window. Complete the
                 // app-internal raise before checking focus, as in AltTab's pipeline.
                 raiseTargetWindow(item, request: request)
-                guard !request.isCancelled else { return }
-                verificationQueue.asyncAfter(deadline: .now() + 0.05) { [self] in
-                    verifyWindowFocus(item, request: request)
-                }
+                scheduleFocusVerification(item, request: request)
             }
         }
     }
 
     private func raiseTargetWindow(_ item: WindowItem, request: WindowFocusRequest) {
-        guard !request.isCancelled, request.age < 0.35,
+        guard !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid,
               let id = item.windowID else { return }
         request.mark("target_raise_started")
@@ -565,66 +562,18 @@ final class WindowCatalog {
         }
         // Rebind an invalid AX proxy by exact ID once. Never select another
         // window merely because it is the only window AX happens to expose.
-        if result == .invalidUIElement, !request.isCancelled, request.age < 0.35 {
+        if result == .invalidUIElement, !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline {
             let source = AXUIElementCreateApplication(item.pid)
             AXUIElementSetMessagingTimeout(source, 0.12)
             let windows = AXRead.value(source, kAXWindowsAttribute) as? [AXUIElement] ?? []
             if let fresh = windows.first(where: { AXRead.windowID($0) == id }),
-               !request.isCancelled, request.age < 0.35,
+               !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline,
                NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid {
                 AXUIElementSetMessagingTimeout(fresh, 0.12)
                 result = AXUIElementPerformAction(fresh, kAXRaiseAction as CFString)
                 request.mark("fresh_raise_returned", result: result.rawValue)
                 queue.async { [self] in remember(fresh, application: item.application) }
             }
-        }
-    }
-
-    private func verifyWindowFocus(_ item: WindowItem, request: WindowFocusRequest) {
-        guard !request.isCancelled else { return }
-        guard request.age < 0.6 else { request.finish("verification_expired"); return }
-        request.mark("verification_started")
-        let source = AXUIElementCreateApplication(item.pid)
-        AXUIElementSetMessagingTimeout(source, 0.12)
-        let actual = AXRead.element(source, kAXFocusedWindowAttribute)
-        let actualID = actual.flatMap(AXRead.windowID)
-        let confirmed = actualID == item.windowID
-        request.mark("focus_observed", windowID: actualID ?? 0)
-        guard !request.isCancelled else { return }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid else {
-            request.finish("foreground_changed")
-            return
-        }
-        // Retry only the selected window's internal raise, and only with evidence
-        // that it has key focus but remains covered. Never replay the key event.
-        if confirmed, request.age < 0.35, isWindowCovered(item), let window = actual,
-           AXRead.windowID(window) == item.windowID, !request.isCancelled {
-            AXUIElementSetMessagingTimeout(window, 0.12)
-            let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            request.mark("occlusion_raise_returned", result: raised.rawValue)
-        }
-        guard !request.isCancelled else { return }
-        if confirmed {
-            let usedAt = Date()
-            publishFocusedWindow(item, at: usedAt)
-            queue.async { [self] in
-                recency.recordWindow(key: item.key, pid: item.pid, isPrimary: item.isPrimaryWindow, at: usedAt)
-            }
-        }
-        request.finish(confirmed ? "confirmed" : "fronted_key_unconfirmed")
-    }
-
-    private func isWindowCovered(_ item: WindowItem) -> Bool {
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        guard let index = rows.firstIndex(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == item.windowID }),
-              let bounds = rows[index][kCGWindowBounds as String] as? [String: Any],
-              let target = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
-        return rows[..<index].contains { row in
-            guard (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.05,
-                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
-            return rect.width >= 70 && rect.height >= 70 && rect.intersects(target)
         }
     }
 
@@ -782,39 +731,83 @@ final class WindowCatalog {
             guard !request.isCancelled else { return }
             let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             request.mark("raise_returned", result: raised.rawValue)
-            verificationQueue.async { [self] in
-                verifyAccessibilityFocus(item, window: window, source: source, request: request,
-                                         activation: activation, completion: completion)
-            }
+            scheduleFocusVerification(item, request: request, window: window, activation: activation,
+                                      completion: completion)
         }
     }
 
-    private func verifyAccessibilityFocus(_ item: WindowItem, window: AXUIElement, source: AXUIElement,
-                                          request: WindowFocusRequest, activation: OSStatus,
-                                          canRetry: Bool = true, completion: @escaping (String?) -> Void) {
-        guard !request.isCancelled else { return }
-        request.mark("verification_started")
-        let actual = AXRead.element(source, kAXFocusedWindowAttribute)
-        let confirmed = (actual.map { CFEqual($0, window) } ?? false) || AXRead.bool(window, kAXFocusedAttribute) == true
-        let success = activation == noErr && confirmed &&
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid
-        guard !request.isCancelled else { return }
-        if !success, canRetry, request.age < 0.6 {
-            request.mark("verification_retry_queued")
-            verificationQueue.asyncAfter(deadline: .now() + 0.18) { [self] in
-                verifyAccessibilityFocus(item, window: window, source: source, request: request,
-                                         activation: activation, canRetry: false, completion: completion)
+    private func focusedTarget(_ item: WindowItem, window: AXUIElement?,
+                               request: WindowFocusRequest) -> AXUIElement? {
+        let source = AXUIElementCreateApplication(item.pid)
+        AXUIElementSetMessagingTimeout(source, 0.12)
+        var actual = AXRead.element(source, kAXFocusedWindowAttribute)
+        // Some apps only expose AXFocused on a window. A different focused
+        // window reported by the application always takes precedence.
+        if actual == nil, let window, AXRead.bool(window, kAXFocusedAttribute) == true {
+            actual = window
+        }
+        let actualID = actual.flatMap(AXRead.windowID)
+        request.mark("focus_observed", windowID: actualID ?? 0)
+        if let id = item.windowID { return actualID == id ? actual : nil }
+        guard let actual, let window, CFEqual(actual, window) else { return nil }
+        return actual
+    }
+
+    /// Both activation paths release the panel immediately. Only verification waits
+    /// for the previous application and WindowServer to finish ordering windows.
+    private func scheduleFocusVerification(_ item: WindowItem, request: WindowFocusRequest,
+                                           window: AXUIElement? = nil, activation: OSStatus = noErr,
+                                           pass: WindowFocusVerification = .initial,
+                                           completion: ((String?) -> Void)? = nil) {
+        verificationQueue.asyncAfter(deadline: .now() + pass.delay) { [self] in
+            guard request.isPending else { return }
+            if item.policy.focusMethod == .windowID, request.age >= WindowFocusVerification.verificationDeadline {
+                request.finish("verification_expired")
+                return
             }
-            return
+            request.mark("verification_started")
+            let target = focusedTarget(item, window: window, request: request)
+            guard request.isPending else { return }
+            let order = target == nil ? nil : item.windowID.map { WindowOrder.current(pid: item.pid, id: $0) }
+            if order == .covered { request.mark("target_covered") }
+            if order == .missing { request.mark("target_not_visible") }
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid
+            guard request.isPending else { return }
+            let action = pass.action(isFrontmost: frontmost, focused: activation == noErr && target != nil,
+                                     order: order, age: request.age)
+            switch action {
+            case .retry:
+                request.mark("verification_retry_queued")
+                scheduleFocusVerification(item, request: request, window: window, activation: activation,
+                                          pass: .retry, completion: completion)
+                return
+            case .raise:
+                // Use the freshly observed, exact AX target only. Never replay a
+                // key event or reactivate an app after the user has switched away.
+                if let target, let id = item.windowID, AXRead.windowID(target) == id,
+                   !item.application.isTerminated, request.age < WindowFocusVerification.raiseDeadline,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid, request.isPending {
+                    AXUIElementSetMessagingTimeout(target, 0.12)
+                    let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+                    request.mark("occlusion_raise_returned", result: raised.rawValue)
+                }
+                scheduleFocusVerification(item, request: request, window: window, activation: activation,
+                                          pass: .afterRaise, completion: completion)
+                return
+            case .confirm:
+                let usedAt = Date()
+                publishFocusedWindow(item, at: usedAt)
+                noteWindowUse(item, at: usedAt)
+                request.finish("confirmed")
+            case .unconfirmed:
+                if !frontmost { request.finish("foreground_changed") }
+                else if order == .covered { request.finish("target_still_covered") }
+                else if order == .missing { request.finish("target_not_visible") }
+                else { request.finish(item.policy.focusMethod == .windowID ? "fronted_key_unconfirmed" : "legacy_unconfirmed") }
+            }
+            if let completion {
+                DispatchQueue.main.async { if !request.isCancelled { completion(nil) } }
+            }
         }
-        if success {
-            let usedAt = Date()
-            publishFocusedWindow(item, at: usedAt)
-            queue.async { [self] in recency.recordWindow(key: item.key, pid: item.pid, isPrimary: item.isPrimaryWindow, at: usedAt) }
-        }
-        request.finish(success ? "confirmed" : "legacy_unconfirmed")
-        if !success { NSLog("Window focus unconfirmed: pid=%d activate=%d", item.pid, activation) }
-        // Confirmation is diagnostic only; it never reopens an application.
-        DispatchQueue.main.async { if !request.isCancelled { completion(nil) } }
     }
 }
