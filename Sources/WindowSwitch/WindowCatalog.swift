@@ -512,12 +512,12 @@ final class WindowCatalog {
         request.mark("activation_queued")
         windowCommandQueue.async { [self] in
             guard !request.isCancelled else { return }
-            request.mark("activation_started")
             guard !item.application.isTerminated, let id = item.windowID else {
                 request.finish("target_unavailable")
                 DispatchQueue.main.async { if !request.isCancelled { completion("目标窗口不可用，请重新选择。") } }
                 return
             }
+            guard request.beginActivation() else { return }
             let activation = WSActivateWindow(item.pid, id)
             request.mark("activation_returned", result: activation)
             guard !request.isCancelled else { return }
@@ -548,7 +548,7 @@ final class WindowCatalog {
     }
 
     private func raiseTargetWindow(_ item: WindowItem, request: WindowFocusRequest) {
-        guard !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline,
+        guard !request.isCancelled, request.activationAge < WindowFocusVerification.raiseDeadline,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid,
               let id = item.windowID else { return }
         request.mark("target_raise_started")
@@ -562,12 +562,12 @@ final class WindowCatalog {
         }
         // Rebind an invalid AX proxy by exact ID once. Never select another
         // window merely because it is the only window AX happens to expose.
-        if result == .invalidUIElement, !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline {
+        if result == .invalidUIElement, !request.isCancelled, request.activationAge < WindowFocusVerification.raiseDeadline {
             let source = AXUIElementCreateApplication(item.pid)
             AXUIElementSetMessagingTimeout(source, 0.12)
             let windows = AXRead.value(source, kAXWindowsAttribute) as? [AXUIElement] ?? []
             if let fresh = windows.first(where: { AXRead.windowID($0) == id }),
-               !request.isCancelled, request.age < WindowFocusVerification.raiseDeadline,
+               !request.isCancelled, request.activationAge < WindowFocusVerification.raiseDeadline,
                NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid {
                 AXUIElementSetMessagingTimeout(fresh, 0.12)
                 result = AXUIElementPerformAction(fresh, kAXRaiseAction as CFString)
@@ -720,7 +720,7 @@ final class WindowCatalog {
             guard !request.isCancelled else { return }
             let focused = AXUIElementSetAttributeValue(source, kAXFocusedWindowAttribute as CFString, window)
             request.mark("focused_returned", result: focused.rawValue)
-            guard !request.isCancelled else { return }
+            guard request.beginActivation() else { return }
             let activation = WSActivateFrontWindowOnly(item.pid)
             request.mark("legacy_activation_returned", result: activation)
             DispatchQueue.main.async {
@@ -761,7 +761,7 @@ final class WindowCatalog {
                                            completion: ((String?) -> Void)? = nil) {
         verificationQueue.asyncAfter(deadline: .now() + pass.delay) { [self] in
             guard request.isPending else { return }
-            if item.policy.focusMethod == .windowID, request.age >= WindowFocusVerification.verificationDeadline {
+            if item.policy.focusMethod == .windowID, request.activationAge >= WindowFocusVerification.verificationDeadline {
                 request.finish("verification_expired")
                 return
             }
@@ -774,7 +774,7 @@ final class WindowCatalog {
             let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid
             guard request.isPending else { return }
             let action = pass.action(isFrontmost: frontmost, focused: activation == noErr && target != nil,
-                                     order: order, age: request.age)
+                                     order: order, age: request.activationAge)
             switch action {
             case .retry:
                 request.mark("verification_retry_queued")
@@ -785,7 +785,7 @@ final class WindowCatalog {
                 // Use the freshly observed, exact AX target only. Never replay a
                 // key event or reactivate an app after the user has switched away.
                 if let target, let id = item.windowID, AXRead.windowID(target) == id,
-                   !item.application.isTerminated, request.age < WindowFocusVerification.raiseDeadline,
+                   !item.application.isTerminated, request.activationAge < WindowFocusVerification.raiseDeadline,
                    NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid, request.isPending {
                     AXUIElementSetMessagingTimeout(target, 0.12)
                     let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString)

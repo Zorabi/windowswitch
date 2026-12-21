@@ -7,6 +7,7 @@ final class WindowFocusRequest {
     let pid: pid_t
     private var windowID: UInt32?
     let startedAt: TimeInterval
+    private var activationStartedAt: TimeInterval?
     private let origin: WindowFocusOrigin
     private var isReopen: Bool
     private let lock = NSLock()
@@ -48,6 +49,24 @@ final class WindowFocusRequest {
     }
 
     var age: TimeInterval { ProcessInfo.processInfo.systemUptime - startedAt }
+
+    /// Reopening or restoring a window can take longer than the entire raise
+    /// budget. Start that budget once, while retaining total latency for statistics.
+    func beginActivation() -> Bool {
+        lock.lock()
+        guard !cancelled, !finished, activationStartedAt == nil else { lock.unlock(); return false }
+        activationStartedAt = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+        mark("activation_started")
+        return true
+    }
+
+    var activationAge: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let activationStartedAt else { return .infinity }
+        return ProcessInfo.processInfo.systemUptime - activationStartedAt
+    }
 
     func markReopen() {
         lock.lock()

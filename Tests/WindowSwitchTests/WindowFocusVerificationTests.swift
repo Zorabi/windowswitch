@@ -63,6 +63,18 @@ final class WindowFocusVerificationTests: XCTestCase {
         XCTAssertEqual(retry.action(isFrontmost: true, focused: true, order: .covered, age: 0.2), .raise)
     }
 
+    func testSlowReopenDoesNotUseUpTheActivationBudget() {
+        let request = WindowFocusRequest(pid: 10, windowID: nil,
+            startedAt: ProcessInfo.processInfo.systemUptime - 2, diagnosticFile: "unused.json",
+            origin: .switcher, isReopen: true)
+        request.updateTarget(2)
+        XCTAssertTrue(request.beginActivation())
+        XCTAssertFalse(request.beginActivation(), "A retry must not restart the deadline")
+        XCTAssertGreaterThan(request.age, WindowFocusVerification.verificationDeadline)
+        XCTAssertEqual(WindowFocusVerification.initial.action(isFrontmost: true, focused: true,
+            order: .covered, age: request.activationAge), .raise)
+    }
+
     func testWindowAppearingLateGetsOneRecheckAndAXOnlyTargetsStillWork() {
         let initial = WindowFocusVerification.initial
         XCTAssertEqual(initial.action(isFrontmost: true, focused: true, order: .missing, age: 0.1), .retry)
