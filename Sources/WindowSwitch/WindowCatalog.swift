@@ -571,7 +571,7 @@ final class WindowCatalog {
     }
 
     func focus(_ item: WindowItem, requestedAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
-               origin: WindowFocusOrigin = .switcher,
+               origin: WindowFocusOrigin = .switcher, panelLatency: TimeInterval? = nil,
                onFronted: @escaping () -> Void = {}, completion: @escaping (String?) -> Void) {
         cancelPendingFocus()
         // A reopen action restores a window of a running application. It must
@@ -581,7 +581,8 @@ final class WindowCatalog {
             return
         }
         let request = WindowFocusRequest(pid: item.pid, windowID: item.windowID, startedAt: requestedAt,
-            diagnosticFile: item.policy.focusDiagnosticFile, origin: origin, isReopen: item.isApplicationEntry)
+            diagnosticFile: item.policy.focusDiagnosticFile, origin: origin, isReopen: item.isApplicationEntry,
+            panelLatency: panelLatency)
         activeFocusRequest = request
         guard let selectedElement = item.element else {
             if item.isPrimaryWindow {

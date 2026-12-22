@@ -18,7 +18,8 @@ final class AppController: NSObject {
     private var sessionSourcePID: pid_t?
     private var loading = false
     private var searchPinned = false
-    private var pendingCommit = false
+    private var pendingCommitAt: TimeInterval?
+    private var panelLatency: TimeInterval?
     private var pendingSteps = 0
     private var paused = UserDefaults.standard.bool(forKey: "switchingPaused")
     private var trusted = false
@@ -60,7 +61,7 @@ final class AppController: NSObject {
             self?.recordDisplayUse(item, at: date)
         }
         keyboard.onAction = { [weak self] action in
-            let receivedAt = ProcessInfo.processInfo.systemUptime
+            let receivedAt = self?.keyboard.eventTime ?? ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.actionReceivedAt = receivedAt
@@ -77,7 +78,7 @@ final class AppController: NSObject {
             guard let self else { return }
             let wasPreview = !self.searchPinned && self.keyboard.commitOnRelease && !self.loading
             self.searchPinned = true
-            self.pendingCommit = false
+            self.pendingCommitAt = nil
             self.keyboard.pinSearch()
             if wasPreview, let id = self.session {
                 self.refreshWindowSnapshot(force: true) { [weak self] items in
@@ -180,13 +181,14 @@ final class AppController: NSObject {
             session = id
             keyboard.panelPresented = true
             searchPinned = false
-            pendingCommit = false
+            pendingCommitAt = nil
             pendingSteps = reverse ? -1 : 1
             let immediate = immediateWindowItems()
             loading = cachedItems.isEmpty
             let index = initialSelectionIndex(in: immediate, steps: pendingSteps)
             switcher.show(immediate, index: index, searching: false, shortcut: keyboard.shortcut.label,
                           commitOnRelease: keyboard.commitOnRelease, loading: loading)
+            panelLatency = actionReceivedAt.map { ProcessInfo.processInfo.systemUptime - $0 }
             if !loading, keyboard.commitOnRelease {
                 // Even a background query can wait on the same WindowServer
                 // transaction as orderFront/orderOut. Skip it for quick switches.
@@ -212,7 +214,7 @@ final class AppController: NSObject {
                     return
                 }
                 let index = self.searchPinned ? 0 : self.initialSelectionIndex(in: items, steps: self.pendingSteps)
-                if self.pendingCommit { self.focus(items[index]) }
+                if self.pendingCommitAt != nil { self.focus(items[index]) }
                 else { self.switcher.show(items, index: index, searching: self.searchPinned, shortcut: self.keyboard.shortcut.label, commitOnRelease: self.keyboard.commitOnRelease) }
             }
         case .openSearch:
@@ -222,7 +224,7 @@ final class AppController: NSObject {
             switcher.enterSearch(with: event)
         case .commit:
             guard session != nil else { return }
-            if loading { pendingCommit = true }
+            if loading { pendingCommitAt = actionReceivedAt ?? ProcessInfo.processInfo.systemUptime }
             else if keyboard.commitOnRelease, !searchPinned, switcher.selected == nil { cancel() }
             else { switcher.commit() }
         case .cancel: cancel()
@@ -234,10 +236,11 @@ final class AppController: NSObject {
         catalog.cancelPendingFocus()
         session = nil
         sessionSourcePID = nil
+        panelLatency = nil
         scanWaiters.removeAll()
         keyboard.panelPresented = false
         loading = false
-        pendingCommit = false
+        pendingCommitAt = nil
         searchPinned = false
         keyboard.finish()
         if !keepPanelForHandoff { switcher.hide(restoreFocus: restoreFocus) }
@@ -393,7 +396,8 @@ final class AppController: NSObject {
 
     private func focus(_ item: WindowItem) {
         guard ApplicationFilters.shared.allows(item) else { cancel(); return }
-        let requestedAt = actionReceivedAt ?? ProcessInfo.processInfo.systemUptime
+        let requestedAt = pendingCommitAt ?? actionReceivedAt ?? ProcessInfo.processInfo.systemUptime
+        let latency = panelLatency
         cancel(restoreFocus: false, keepPanelForHandoff: !item.isLocalSettings)
         if item.isLocalSettings {
             preferences?.window?.deminiaturize(nil)
@@ -403,7 +407,7 @@ final class AppController: NSObject {
         let releasePanel = switcher.beginFocusHandoff { [weak self] reason in
             self?.catalog.notePanelRelease(reason)
         }
-        catalog.focus(item, requestedAt: requestedAt, onFronted: releasePanel) { [weak self] error in
+        catalog.focus(item, requestedAt: requestedAt, panelLatency: latency, onFronted: releasePanel) { [weak self] error in
             releasePanel()
             guard let self, self.session == nil else { return }
             if let error { self.showResult(error) }
@@ -437,7 +441,7 @@ final class AppController: NSObject {
         sessionSourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         session = id
         keyboard.panelPresented = true
-        pendingCommit = false
+        pendingCommitAt = nil
         searchPinned = true
         recordForegroundWindowUse()
         catalog.noteFocusedWindow()
@@ -445,6 +449,7 @@ final class AppController: NSObject {
         loading = cachedItems.isEmpty
         switcher.show(immediate, index: 0, searching: true, shortcut: keyboard.shortcut.label,
                       commitOnRelease: keyboard.commitOnRelease, loading: loading)
+        panelLatency = actionReceivedAt.map { ProcessInfo.processInfo.systemUptime - $0 }
         refreshWindowSnapshot(force: true) { [weak self] items in
             guard let self, self.session == id else { return }
             if self.loading {

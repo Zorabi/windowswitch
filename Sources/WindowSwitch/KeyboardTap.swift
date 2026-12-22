@@ -65,6 +65,7 @@ struct CloseShortcutReleaseState {
 final class KeyboardTap {
     enum Action { case next(Bool), commit, cancel, openSearch, search(NSEvent) }
     var onAction: ((Action) -> Void)?
+    private(set) var eventTime: TimeInterval?
     var onRecord: ((Int64, CGEventFlags, String?) -> Void)?
     var onCloseShortcut: (() -> Void)?
     var shortcut = SwitchShortcut.load()
@@ -124,6 +125,9 @@ final class KeyboardTap {
         }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let now = ProcessInfo.processInfo.systemUptime
+        // Include any time the key spent waiting for the main run loop.
+        let timestamp = TimeInterval(event.timestamp) / 1_000_000_000
+        eventTime = timestamp > 0 && timestamp <= now ? timestamp : now
         let commandChanged = closeRelease.isCommandDown != event.flags.contains(.maskCommand)
         closeRelease.update(type: type, code: code, flags: event.flags, at: now)
         if (code == 13 && (type == .keyDown || type == .keyUp)) || commandChanged {

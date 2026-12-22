@@ -9,6 +9,7 @@ final class WindowFocusRequest {
     let startedAt: TimeInterval
     private var activationStartedAt: TimeInterval?
     private let origin: WindowFocusOrigin
+    private let panelLatency: TimeInterval?
     private var isReopen: Bool
     private let lock = NSLock()
     private var cancelled = false
@@ -20,12 +21,13 @@ final class WindowFocusRequest {
     private static var newestStarts: [String: TimeInterval] = [:]
 
     init(pid: pid_t, windowID: UInt32?, startedAt: TimeInterval, diagnosticFile: String,
-         origin: WindowFocusOrigin, isReopen: Bool) {
+         origin: WindowFocusOrigin, isReopen: Bool, panelLatency: TimeInterval? = nil) {
         self.pid = pid
         self.windowID = windowID
         self.startedAt = startedAt
         self.diagnosticFile = diagnosticFile
         self.origin = origin
+        self.panelLatency = panelLatency
         self.isReopen = isReopen
         mark("main_received")
     }
@@ -107,20 +109,30 @@ final class WindowFocusRequest {
         let resolvedOutcome = cancelled ? "cancelled" : outcome
         let isReopen = self.isReopen
         let milliseconds = age * 1000
-        let snapshot: [String: Any] = [
-            "recordedAt": ISO8601DateFormatter().string(from: Date()),
-            "pid": pid, "windowID": windowID ?? 0, "outcome": resolvedOutcome,
-            "elapsedMs": milliseconds, "stages": stages, "origin": origin.rawValue,
-            "isReopen": isReopen
-        ]
+        let recordedAt = Date()
+        let stages = self.stages
+        let id = windowID
         lock.unlock()
         SwitchStatistics.shared.record(origin: origin, isReopen: isReopen,
                                        outcome: resolvedOutcome, milliseconds: milliseconds)
         let start = startedAt
         let filename = diagnosticFile
-        Self.outputQueue.async {
+        Self.outputQueue.async { [pid, origin, panelLatency] in
             guard start >= (Self.newestStarts[filename] ?? 0) else { return }
             Self.newestStarts[filename] = start
+            var snapshot: [String: Any] = [
+                "recordedAt": ISO8601DateFormatter().string(from: recordedAt),
+                "pid": pid, "windowID": id ?? 0, "outcome": resolvedOutcome,
+                "elapsedMs": milliseconds, "stages": stages, "origin": origin.rawValue,
+                "isReopen": isReopen
+            ]
+            if let panelLatency { snapshot["keyToPanelMs"] = panelLatency * 1000 }
+            let activation = stages.first { stage in
+                let phase = stage["phase"] as? String
+                return phase == "activation_returned" || phase == "legacy_activation_returned"
+            }
+            snapshot["confirmToActivationMs"] = activation?["elapsedMs"]
+            if resolvedOutcome == "confirmed" { snapshot["confirmToFocusMs"] = milliseconds }
             guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("dongx.windowswitch") else { return }
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

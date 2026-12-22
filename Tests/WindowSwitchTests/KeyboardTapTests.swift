@@ -103,6 +103,21 @@ final class KeyboardTapTests: XCTestCase {
         XCTAssertFalse(tap.switching)
     }
 
+    func testSwitchAndCommitUseTheirOwnEventTimestamps() {
+        let tap = KeyboardTap()
+        tap.commitOnRelease = true
+        tap.shortcut = .standard
+        tap.searchShortcut = .searchStandard
+        var times = [TimeInterval]()
+        tap.onAction = { _ in if let time = tap.eventTime { times.append(time) } }
+        let down = event(48, .maskAlternate), release = event(58, [])
+        down.timestamp = 1_000_000_000
+        release.timestamp = 1_125_000_000
+        _ = tap.receive(.keyDown, down)
+        _ = tap.receive(.flagsChanged, release)
+        XCTAssertEqual(times, [1, 1.125])
+    }
+
     func testPreviewHandlesArrowsAndPinningWithoutAKeyWindow() {
         let tap = KeyboardTap()
         tap.commitOnRelease = true
