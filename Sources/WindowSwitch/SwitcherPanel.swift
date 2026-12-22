@@ -12,6 +12,7 @@ private final class SwitchPanel: NSPanel {
 
 private final class WindowTable: NSTableView {
     var onMouseSelection: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         if selectedRow >= 0 { onMouseSelection?() }
@@ -79,6 +80,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var all: [WindowItem] = []
     private var filtered: [WindowItem] = []
     private var localMonitor: Any?
+    private var outsideClickMonitor: Any?
     private var loading = false
     private var closing = false
     private var presentationID = UUID()
@@ -92,6 +94,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         super.init()
         panel.title = "窗序 · 窗口切换"
         panel.level = .floating
+        panel.animationBehavior = .none
         panel.isOpaque = true
         panel.backgroundColor = .windowBackgroundColor
         panel.titleVisibility = .hidden
@@ -126,7 +129,11 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         ])
         search.setAccessibilityLabel("搜索窗口或应用")
         search.focusRingType = .none
-        search.onMouseFocus = { [weak self] in self?.onSearch?(); self?.setSearchFooter() }
+        search.onMouseFocus = { [weak self] in
+            guard let self else { return }
+            if !self.panel.isKeyWindow || !NSApp.isActive { self.focusSearch() }
+            else { self.onSearch?(); self.setSearchFooter() }
+        }
         search.isBezeled = false
         search.drawsBackground = false
         search.font = .systemFont(ofSize: 15)
@@ -261,13 +268,33 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             panel.setFrameOrigin(NSPoint(x: area.midX - panel.frame.width / 2, y: area.midY - panel.frame.height / 2 + 25))
         }
         closing = false
-        if searching || !commitOnRelease { activateSearchPanel() }
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(search)
-        updateCaret()
+        if searching || !commitOnRelease {
+            activateSearchPanel()
+        } else {
+            // The event tap already handles navigation and modifier release.
+            // A preview needs neither key-window ownership nor a field editor.
+            panel.initialFirstResponder = table
+            // AppKit can retain the previous editor across orderOut. End it
+            // so the first click reaches the search field and pins the panel.
+            if search.currentEditor() != nil { panel.makeFirstResponder(table) }
+            panel.orderFrontRegardless()
+            if outsideClickMonitor == nil {
+                outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                    matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+                ) { [weak self] _ in
+                    guard let self, self.outsideClickMonitor != nil, !self.closing else { return }
+                    self.onCancel?()
+                }
+            }
+        }
         if localMonitor == nil {
-            localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, event.window === self.panel else { return event }
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self else { return event }
+                if event.type != .keyDown {
+                    if self.outsideClickMonitor != nil, event.window !== self.panel { self.onCancel?() }
+                    return event
+                }
+                guard event.window === self.panel else { return event }
                 if event.keyCode == 3, event.modifierFlags.contains(.command),
                    event.modifierFlags.intersection([.control, .shift]).isEmpty {
                     self.focusSearch(selectAll: true)
@@ -314,15 +341,22 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         onSearch?()
         setSearchFooter()
         activateSearchPanel()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(search)
-        updateCaret()
         if selectAll { search.currentEditor()?.selectAll(nil) }
     }
 
     private func activateSearchPanel() {
+        stopMonitoringOutsideClicks()
         onWillActivate?()
         NSApp.activate(ignoringOtherApps: true)
+        panel.initialFirstResponder = search
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(search)
+        updateCaret()
+    }
+
+    private func stopMonitoringOutsideClicks() {
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        outsideClickMonitor = nil
     }
 
     private func updateCaret() {
@@ -347,6 +381,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard panel.isVisible else { return {} }
         closing = true
         spinner.stopAnimation(nil)
+        stopMonitoringOutsideClicks()
         panel.ignoresMouseEvents = true
         panel.orderOut(nil)
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
@@ -365,7 +400,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         presentationID = UUID()
         closing = true
         spinner.stopAnimation(nil)
-        panel.orderOut(nil)
+        stopMonitoringOutsideClicks()
+        if panel.isVisible { panel.orderOut(nil) }
         panel.alphaValue = 1
         panel.ignoresMouseEvents = false
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
@@ -427,7 +463,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard filtered.indices.contains(row) else { return nil }
         let item = filtered[row]
-        let cell = WindowCell(frame: .zero)
+        let identifier = NSUserInterfaceItemIdentifier("WindowCell")
+        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)
+        cell.identifier = identifier
         cell.icon.image = item.application.icon
         cell.title.stringValue = item.title
         if item.isLocalSettings {

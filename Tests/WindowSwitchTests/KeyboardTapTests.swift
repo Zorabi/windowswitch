@@ -103,6 +103,31 @@ final class KeyboardTapTests: XCTestCase {
         XCTAssertFalse(tap.switching)
     }
 
+    func testPreviewHandlesArrowsAndPinningWithoutAKeyWindow() {
+        let tap = KeyboardTap()
+        tap.commitOnRelease = true
+        tap.shortcut = .standard
+        tap.searchShortcut = .searchStandard
+        var steps = [Bool](), pinned = 0, commits = 0
+        tap.onAction = {
+            switch $0 {
+            case .next(let reverse): steps.append(reverse)
+            case .openSearch: pinned += 1
+            case .commit: commits += 1
+            default: XCTFail("Unexpected action")
+            }
+        }
+        _ = tap.receive(.keyDown, event(48, .maskAlternate))
+        tap.panelPresented = true
+        XCTAssertNil(tap.receive(.keyDown, event(126, .maskAlternate)))
+        XCTAssertNil(tap.receive(.keyDown, event(125, .maskAlternate)))
+        XCTAssertNil(tap.receive(.keyDown, event(3, .maskAlternate)))
+        _ = tap.receive(.flagsChanged, event(58, []))
+        XCTAssertEqual(steps, [false, true, false])
+        XCTAssertEqual(pinned, 1)
+        XCTAssertEqual(commits, 0)
+    }
+
     func testReverseSelectionKeepsSessionUntilBaseModifierReleased() {
         let tap = KeyboardTap()
         tap.commitOnRelease = true

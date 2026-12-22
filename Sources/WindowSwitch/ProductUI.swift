@@ -187,6 +187,7 @@ final class SearchField: NSTextField {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     var onMouseFocus: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onMouseFocus?(); super.mouseDown(with: event) }
     override func becomeFirstResponder() -> Bool { let value = super.becomeFirstResponder(); needsDisplay = true; return value }
     override func resignFirstResponder() -> Bool { let value = super.resignFirstResponder(); needsDisplay = true; return value }
