@@ -2,6 +2,26 @@
 // Copyright (c) 2026 dongx.
 #include "WindowFocus.h"
 #include <ApplicationServices/ApplicationServices.h>
+#include <stdlib.h>
+
+uint32_t *WSCopyWindowIDs(size_t *count) {
+    *count = 0;
+    // CGWindowListCreate stores raw IDs, not CFNumbers. It is unavailable
+    // directly in Swift. Never bridge the returned array to NSArray.
+    CFArrayRef windows = CGWindowListCreate(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+                                             kCGNullWindowID);
+    if (!windows) return NULL;
+    size_t n = (size_t)CFArrayGetCount(windows);
+    uint32_t *ids = calloc(n ? n : 1, sizeof(*ids));
+    if (ids) {
+        for (size_t i = 0; i < n; ++i) {
+            ids[i] = (CGWindowID)(uintptr_t)CFArrayGetValueAtIndex(windows, (CFIndex)i);
+        }
+        *count = n;
+    }
+    CFRelease(windows);
+    return ids;
+}
 
 int32_t WSActivateFrontWindowOnly(pid_t pid) {
     ProcessSerialNumber process = {0, 0};

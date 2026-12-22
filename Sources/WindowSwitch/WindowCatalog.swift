@@ -214,20 +214,18 @@ final class WindowCatalog {
         queue.async { [self] in recency.recordWindow(key: key, pid: pid, isPrimary: false, at: now) }
     }
 
-    func load(additionalItems: [WindowItem] = [], completion: @escaping ([WindowItem]) -> Void) {
-        let apps = NSWorkspace.shared.runningApplications.filter { app in
-            guard !app.isTerminated, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return false }
-            let policy = ApplicationWindowPolicy.forApplication(bundleID: app.bundleIdentifier)
-            return app.activationPolicy == .regular || policy.includesNonRegularApplication
-        }
+    func load(additionalItems: [WindowItem] = [], completion: @escaping ([WindowItem], WindowSnapshot?) -> Void) {
         queue.async { [self] in
-            let cgWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-            let allCGWindows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-            let liveWindowIDs = Set(allCGWindows.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
-            var order: [CGWindowID: Int] = [:]
-            for (index, row) in cgWindows.enumerated() {
-                if let id = row[kCGWindowNumber as String] as? NSNumber { order[id.uint32Value] = index }
+            let apps = NSWorkspace.shared.runningApplications.filter { app in
+                guard !app.isTerminated, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return false }
+                let policy = ApplicationWindowPolicy.forApplication(bundleID: app.bundleIdentifier)
+                return app.activationPolicy == .regular || policy.includesNonRegularApplication
             }
+            let snapshot = WindowSnapshot.read()
+            let visible = snapshot?.visible ?? []
+            let byPID = Dictionary(grouping: visible, by: \.pid)
+            var order: [CGWindowID: Int] = [:]
+            for (index, window) in visible.enumerated() { order[window.id] = index }
             var items: [WindowItem] = []
             var seen: Set<String> = []
             var diagnostics: [[String: Any]] = []
@@ -295,8 +293,8 @@ final class WindowCatalog {
                     if !reportedKeys.contains(key),
                        !policy.retainsUnreportedWindow(isPrimary: item.isPrimaryWindow, isMinimized: item.minimized,
                            isApplicationHidden: app.isHidden,
-                           isOnscreen: cgWindows.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == item.windowID },
-                           hasReliableWindowList: readResult == .success) { continue }
+                           isOnscreen: item.windowID.flatMap { order[$0] } != nil,
+                           hasReliableWindowList: snapshot != nil && readResult == .success) { continue }
                     items.append(item)
                     cached[key] = item
                 }
@@ -305,10 +303,10 @@ final class WindowCatalog {
                           policy.retainsUnreportedWindow(isPrimary: item.isPrimaryWindow,
                               isMinimized: AXRead.bool(element, kAXMinimizedAttribute) == true,
                               isApplicationHidden: app.isHidden,
-                              isOnscreen: cgWindows.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == item.windowID },
-                              hasReliableWindowList: readResult == .success),
+                              isOnscreen: item.windowID.flatMap { order[$0] } != nil,
+                              hasReliableWindowList: snapshot != nil && readResult == .success),
                           item.windowID == AXRead.windowID(element),
-                          item.windowID.map(liveWindowIDs.contains) == true || AXRead.bool(element, kAXMinimizedAttribute) == true || app.isHidden else { continue }
+                          item.windowID.map({ snapshot?.liveIDs?.contains($0) ?? true }) == true || AXRead.bool(element, kAXMinimizedAttribute) == true || app.isHidden else { continue }
                     items.append(item)
                     seen.insert(item.key)
                 }
@@ -317,15 +315,10 @@ final class WindowCatalog {
                     "activationPolicy": app.activationPolicy.rawValue, "axError": readResult.rawValue,
                     "reportedWindows": reportedWindows.count, "candidateWindows": candidateKeys.count,
                     "listedWindows": items.count - before, "windows": windowDetails,
-                    "systemWindows": allCGWindows.filter {
-                        ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier
-                    }.compactMap { row -> [String: Any]? in
-                        guard let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                              let width = bounds["Width"] as? NSNumber, let height = bounds["Height"] as? NSNumber,
-                              width.doubleValue >= 70, height.doubleValue >= 70 else { return nil }
-                        return ["id": row[kCGWindowNumber as String] ?? 0,
-                                "width": width, "height": height,
-                                "layer": row[kCGWindowLayer as String] ?? 0]
+                    "systemWindows": (byPID[app.processIdentifier] ?? []).compactMap { window -> [String: Any]? in
+                        guard window.bounds.width >= 70, window.bounds.height >= 70 else { return nil }
+                        return ["id": window.id, "width": window.bounds.width,
+                                "height": window.bounds.height, "layer": window.layer]
                     }
                 ])
                 let titles = items.filter { $0.pid == app.processIdentifier && $0.element != nil }.map(\.title)
@@ -368,7 +361,7 @@ final class WindowCatalog {
                 if leftOrder != rightOrder { return leftOrder < rightOrder }
                 return left.key < right.key
             }
-            DispatchQueue.main.async { completion(items) }
+            DispatchQueue.main.async { completion(items, snapshot) }
         }
     }
 
@@ -654,7 +647,9 @@ final class WindowCatalog {
                                         onFronted: onFronted, completion: completion)
                 }
             } else {
-                focusWindowByID(item, request: request, onFronted: onFronted, completion: completion)
+                DispatchQueue.main.async { [self] in
+                    focusWindowByID(item, request: request, onFronted: onFronted, completion: completion)
+                }
             }
         }
     }
@@ -663,10 +658,19 @@ final class WindowCatalog {
                                      request: WindowFocusRequest, onFronted: @escaping () -> Void,
                                      completion: @escaping (String?) -> Void) {
         if item.policy.focusMethod == .windowID {
-            if item.isPrimaryWindow, !item.minimized, !item.application.isHidden, let id = item.windowID,
-               let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
-               !rows.contains(where: { ($0[kCGWindowIsOnscreen as String] as? Bool) == true }) {
-                resolveUnavailablePrimaryWindow(item, request: request, onFronted: onFronted, completion: completion)
+            if item.isPrimaryWindow, !item.minimized, !item.application.isHidden, let id = item.windowID {
+                windowCommandQueue.async { [self] in
+                    guard request.isPending else { return }
+                    let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
+                    guard request.isPending else { return }
+                    if let rows, !rows.contains(where: { ($0[kCGWindowIsOnscreen as String] as? Bool) == true }) {
+                        resolveUnavailablePrimaryWindow(item, request: request, onFronted: onFronted, completion: completion)
+                    } else {
+                        DispatchQueue.main.async { [self] in
+                            focusWindowByID(item, request: request, onFronted: onFronted, completion: completion)
+                        }
+                    }
+                }
             } else {
                 focusWindowByID(item, request: request, onFronted: onFronted, completion: completion)
             }

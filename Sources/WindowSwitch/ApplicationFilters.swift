@@ -20,21 +20,35 @@ final class ApplicationFilters {
     private let rulesKey = "applicationFilterRules"
     private let appsKey = "applicationFilterApps"
 
+    private var rules: [String: String] { defaults.dictionary(forKey: rulesKey) as? [String: String] ?? [:] }
+
     func mode(for bundleID: String) -> ApplicationFilterMode {
-        let rules = defaults.dictionary(forKey: rulesKey) as? [String: String] ?? [:]
+        mode(for: bundleID, rules: rules)
+    }
+
+    private func mode(for bundleID: String, rules: [String: String]) -> ApplicationFilterMode {
         if let value = rules[bundleID], let mode = ApplicationFilterMode(rawValue: value) { return mode }
         return bundleID == "com.apple.finder" ? .hideReopen : .allowed
     }
 
     func set(_ mode: ApplicationFilterMode, for bundleID: String) {
-        var rules = defaults.dictionary(forKey: rulesKey) as? [String: String] ?? [:]
+        var rules = self.rules
         rules[bundleID] = mode.rawValue
         defaults.set(rules, forKey: rulesKey)
     }
 
     func allows(_ item: WindowItem) -> Bool {
+        allows(item, rules: rules)
+    }
+
+    func visibleItems(_ items: [WindowItem]) -> [WindowItem] {
+        let rules = self.rules
+        return items.filter { allows($0, rules: rules) }
+    }
+
+    private func allows(_ item: WindowItem, rules: [String: String]) -> Bool {
         guard let bundleID = item.application.bundleIdentifier else { return true }
-        switch mode(for: bundleID) {
+        switch mode(for: bundleID, rules: rules) {
         case .allowed: return true
         case .hideReopen: return !item.isApplicationEntry
         case .hidden: return false

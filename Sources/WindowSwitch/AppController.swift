@@ -26,9 +26,13 @@ final class AppController: NSObject {
     private var lastSwitchError: String?
     private var actionReceivedAt: TimeInterval?
     private var cachedItems: [WindowItem] = []
+    private var snapshot: WindowSnapshot?
+    private let snapshotQueue = DispatchQueue(label: "dongx.windowswitch.metadata", qos: .userInitiated)
+    private var metadataInFlight = false
     private var displayRecency = WindowRecency()
     private var observedFocus: [pid_t: (key: String, date: Date)] = [:]
     private var scanInFlight = false
+    private var activationRefresh: DispatchWorkItem?
     private var lastScan = Date.distantPast
     private var scanWaiters: [([WindowItem]) -> Void] = []
     private struct CloseWindowHandoff {
@@ -38,6 +42,7 @@ final class AppController: NSObject {
         let previousPID: pid_t?
         let startedAt = ProcessInfo.processInfo.systemUptime
         var targetPID: pid_t?
+        var checkedClosedWindow = false
     }
     private var closeWindowHandoff: CloseWindowHandoff?
     private var activationHistory = ApplicationActivationHistory()
@@ -69,9 +74,17 @@ final class AppController: NSObject {
         switcher.onSelect = { [weak self] item in self?.focus(item) }
         switcher.onCancel = { [weak self] in self?.cancel() }
         switcher.onSearch = { [weak self] in
-            self?.searchPinned = true
-            self?.pendingCommit = false
-            self?.keyboard.pinSearch()
+            guard let self else { return }
+            let wasPreview = !self.searchPinned && self.keyboard.commitOnRelease && !self.loading
+            self.searchPinned = true
+            self.pendingCommit = false
+            self.keyboard.pinSearch()
+            if wasPreview, let id = self.session {
+                self.refreshWindowSnapshot(force: true) { [weak self] items in
+                    guard let self, self.session == id else { return }
+                    self.switcher.updateItems(items)
+                }
+            }
         }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -92,9 +105,7 @@ final class AppController: NSObject {
             }
             self.recordForegroundWindowUse()
             self.catalog.noteFocusedWindow()
-            if self.session == nil {
-                self.refreshWindowSnapshot(force: true)
-            }
+            self.scheduleActivationRefresh()
             if !self.switcher.panel.isVisible { self.preferences?.restoreAfterSwitcher() }
         }
         terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -121,6 +132,7 @@ final class AppController: NSObject {
     }
 
     func stop() {
+        activationRefresh?.cancel()
         cancelCloseWindowHandoff()
         catalog.cancelPendingFocus()
         keyboard.stop()
@@ -176,9 +188,12 @@ final class AppController: NSObject {
             switcher.show(immediate, index: index, searching: false, shortcut: keyboard.shortcut.label,
                           commitOnRelease: keyboard.commitOnRelease, loading: loading)
             if !loading, keyboard.commitOnRelease {
-                // A warm, held-key session needs no scan callback on the input queue.
-                // Refresh the next session's cache without rebuilding this list.
-                refreshWindowSnapshot(force: Date().timeIntervalSince(lastScan) >= 0.5)
+                // Even a background query can wait on the same WindowServer
+                // transaction as orderFront/orderOut. Skip it for quick switches.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self, self.session == id, !self.searchPinned else { return }
+                    self.refreshWindowMetadata()
+                }
                 return
             }
             refreshWindowSnapshot(force: true) { [weak self] items in
@@ -204,12 +219,11 @@ final class AppController: NSObject {
             searchWindows()
         case .search(let event):
             guard session != nil else { return }
-            searchPinned = true
-            pendingCommit = false
             switcher.enterSearch(with: event)
         case .commit:
             guard session != nil else { return }
             if loading { pendingCommit = true }
+            else if keyboard.commitOnRelease, !searchPinned, switcher.selected == nil { cancel() }
             else { switcher.commit() }
         case .cancel: cancel()
         }
@@ -241,16 +255,10 @@ final class AppController: NSObject {
         if let bundleID = app.bundleIdentifier, ApplicationFilters.shared.mode(for: bundleID) == .hidden { return }
         cancelCloseWindowHandoff()
         displayRecency.recordApplication(pid: app.processIdentifier, at: Date())
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let windows = rows.filter {
-            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier
-        }
-        let sourceWindowIDs = visibleWindowIDs(in: windows)
-        // Floating/helper windows can precede the actual switchable window.
-        let knownWindowID = sourceWindowIDs.first { id in
-            cachedItems.contains { $0.pid == app.processIdentifier && $0.windowID == id && !$0.isApplicationEntry }
-        }
-        guard let windowID = knownWindowID ?? sourceWindowIDs.first else { return }
+        // The event tap must pass Cmd+W on without waiting for WindowServer.
+        let pid = app.processIdentifier
+        guard let windowID = cachedForegroundWindow(pid: pid)?.windowID ??
+                snapshot?.visible.first(where: { $0.pid == pid && $0.blocksAutomaticReturn })?.id else { return }
         // The AX focused-window notification may be absent or arrive after the
         // window disappears. Preserve its use before forwarding the close key.
         if let item = cachedItems.first(where: { $0.pid == app.processIdentifier && $0.windowID == windowID }) {
@@ -261,46 +269,62 @@ final class AppController: NSObject {
         let previousPID = activationHistory.currentPID == app.processIdentifier ? activationHistory.previousPID : nil
         let handoff = CloseWindowHandoff(source: app, windowID: windowID, previousPID: previousPID)
         closeWindowHandoff = handoff
-        // Give the original key event time to reach the application. Poll only
-        // this bounded close request; the normal catalog scan interval is unchanged.
+        scheduleCloseCheck(handoff.id)
+    }
+
+    private func scheduleCloseCheck(_ id: UUID) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.returnFocusAfterClose(handoff.id)
+            self?.returnFocusAfterClose(id)
         }
     }
 
-    private func returnFocusAfterClose(_ id: UUID) {
-        guard let handoff = closeWindowHandoff, handoff.id == id, handoff.targetPID == nil else { return }
+    private func currentCloseHandoff(_ id: UUID) -> CloseWindowHandoff? {
+        guard let handoff = closeWindowHandoff, handoff.id == id, handoff.targetPID == nil else { return nil }
         guard trusted, !paused, recorder == nil, session == nil, !switcher.panel.isVisible,
               ProcessInfo.processInfo.systemUptime - handoff.startedAt < 0.6,
               !handoff.source.isTerminated,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == handoff.source.processIdentifier else {
             cancelCloseWindowHandoff()
-            return
+            return nil
         }
-        let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let remaining = rows.filter { row in
-            (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == handoff.source.processIdentifier
-        }
-        // Some applications keep closed windows registered with WindowServer.
-        // Only visible windows block handoff, including uncached confirmations.
-        let remainingIDs = visibleWindowIDs(in: remaining)
-        let originalStillVisible = remainingIDs.contains(handoff.windowID)
-        let hasOtherVisibleWindow = remainingIDs.contains { $0 != handoff.windowID }
-        // A W key-up is observed before the application necessarily finishes
-        // handling its shortcut. Wait for Command release and a quiet interval too.
-        if !keyboard.canReturnAfterClose || originalStillVisible || hasOtherVisibleWindow {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                self?.returnFocusAfterClose(id)
+        return handoff
+    }
+
+    private func returnFocusAfterClose(_ id: UUID) {
+        guard currentCloseHandoff(id) != nil else { return }
+        // No window query while the original shortcut is still held. Only one
+        // check is outstanding and a later switch invalidates its result.
+        guard keyboard.canReturnAfterClose else { scheduleCloseCheck(id); return }
+        snapshotQueue.async { [weak self] in
+            let visible = ScreenWindow.read()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let handoff = self.currentCloseHandoff(id) else { return }
+                guard self.keyboard.canReturnAfterClose, let visible else {
+                    self.scheduleCloseCheck(id)
+                    return
+                }
+                let pid = handoff.source.processIdentifier
+                if !handoff.checkedClosedWindow, !visible.contains(where: { $0.id == handoff.windowID }) {
+                    self.closeWindowHandoff?.checkedClosedWindow = true
+                    let source = self.cachedItems.first { $0.pid == pid && $0.windowID == handoff.windowID }
+                    self.refreshWindowMetadata(afterClosing: source)
+                }
+                guard let ids = AutomaticReturnPolicy.visibleTargets(afterClosing: pid, in: visible) else {
+                    self.scheduleCloseCheck(id)
+                    return
+                }
+                self.completeCloseHandoff(handoff, visibleIDs: ids)
             }
-            return
         }
-        let visibleIDs = Set(visibleWindowIDs(in: rows))
-        let items = immediateWindowItems(applyFilters: false)
-        cachedItems = items
+    }
+
+    private func completeCloseHandoff(_ handoff: CloseWindowHandoff, visibleIDs: Set<CGWindowID>) {
+        let id = handoff.id
+        let items = immediateWindowItems()
         let candidates = items.filter {
             $0.pid != handoff.source.processIdentifier && $0.canRepresentForegroundWindow &&
             !$0.minimized && !$0.application.isHidden &&
-            $0.windowID.map(visibleIDs.contains) == true && ApplicationFilters.shared.allows($0)
+            $0.windowID.map(visibleIDs.contains) == true
         }
         guard let targetPID = AutomaticReturnPolicy.targetPID(previousPID: handoff.previousPID,
             eligiblePIDs: candidates.map(\.pid), excludedFallbackPID: NSRunningApplication.current.processIdentifier),
@@ -354,17 +378,6 @@ final class AppController: NSObject {
         }
     }
 
-    private func visibleWindowIDs(in rows: [[String: Any]]) -> [CGWindowID] {
-        rows.compactMap { row in
-            guard (row[kCGWindowIsOnscreen as String] as? Bool) == true,
-                  (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.05,
-                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width >= 70, rect.height >= 70 else { return nil }
-            return (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-        }
-    }
-
     private func localSettingsItems() -> [WindowItem] {
         let app = NSRunningApplication.current
         guard let preferences, preferences.hasOpenSettings, let window = preferences.window else {
@@ -415,9 +428,6 @@ final class AppController: NSObject {
     @objc func searchWindows() {
         guard trusted else { showPreferences(); return }
         if session != nil {
-            searchPinned = true
-            pendingCommit = false
-            keyboard.pinSearch()
             switcher.focusSearch(selectAll: true)
             return
         }
@@ -440,8 +450,48 @@ final class AppController: NSObject {
             if self.loading {
                 self.loading = false
                 self.switcher.show(items, index: 0, searching: true, shortcut: self.keyboard.shortcut.label, commitOnRelease: self.keyboard.commitOnRelease)
-            } else { self.switcher.updateItems(self.immediateWindowItems()) }
+            } else { self.switcher.updateItems(items) }
         }
+    }
+
+    private func scheduleActivationRefresh() {
+        activationRefresh?.cancel()
+        guard session == nil else { return }
+        let refresh = DispatchWorkItem { [weak self] in
+            guard let self, self.session == nil else { return }
+            self.refreshWindowSnapshot(force: true)
+        }
+        activationRefresh = refresh
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: refresh)
+    }
+
+    private func refreshWindowMetadata(afterClosing source: WindowItem? = nil) {
+        let requestedSession = session
+        if source == nil {
+            guard !metadataInFlight else { return }
+            metadataInFlight = true
+        }
+        snapshotQueue.async { [weak self] in
+            let snapshot = WindowSnapshot.read(afterClosing: source)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if source == nil { self.metadataInFlight = false }
+                guard let snapshot, self.acceptSnapshot(snapshot) else { return }
+                let items = snapshot.reconcile(self.cachedItems)
+                guard !items.elementsEqual(self.cachedItems, by: { $0.key == $1.key }) else { return }
+                self.cachedItems = items
+                if let requestedSession, self.session == requestedSession, !self.loading {
+                    self.switcher.updateItems(self.immediateWindowItems())
+                }
+            }
+        }
+    }
+
+    // A slow AX scan can finish after a more recent close or switch.
+    private func acceptSnapshot(_ fresh: WindowSnapshot) -> Bool {
+        if let snapshot, snapshot.sampledAt > fresh.sampledAt { return false }
+        snapshot = fresh
+        return true
     }
 
     /// Main-thread cache delivery. Only one expensive AX scan may be outstanding.
@@ -451,76 +501,46 @@ final class AppController: NSObject {
         guard !scanInFlight else { return }
         guard force || Date().timeIntervalSince(lastScan) >= 3 else { return }
         scanInFlight = true
-        catalog.load(additionalItems: localSettingsItems()) { [weak self] items in
+        catalog.load(additionalItems: localSettingsItems()) { [weak self] items, snapshot in
             guard let self else { return }
             let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
             let items = items.filter { livePIDs.contains($0.pid) && !$0.application.isTerminated }
-            self.cachedItems = items
-            self.displayRecency.retain(windowKeys: Set(items.map(\.key)), pids: livePIDs)
+            if let snapshot, !self.acceptSnapshot(snapshot), let newer = self.snapshot {
+                self.cachedItems = newer.reconcile(items)
+            } else {
+                self.cachedItems = items
+            }
+            self.displayRecency.retain(windowKeys: Set(self.cachedItems.map(\.key)), pids: livePIDs)
             self.observedFocus = self.observedFocus.filter { livePIDs.contains($0.key) }
             self.lastScan = Date()
             self.scanInFlight = false
             let waiters = self.scanWaiters
             self.scanWaiters.removeAll()
-            // Reconcile only when a caller is waiting to show results. Background
-            // publication should not block input on another WindowServer round trip.
             if !waiters.isEmpty {
-                let current = self.immediateWindowItems(applyFilters: false)
-                self.cachedItems = current
-                let visible = current.filter { ApplicationFilters.shared.allows($0) }
+                let visible = self.immediateWindowItems()
                 waiters.forEach { $0(visible) }
             }
         }
     }
 
-    /// Reconcile cached IDs with lightweight system metadata, without AX messages.
-    /// Closed windows become eligible application entries without waiting for AX.
-    private func immediateWindowItems(applyFilters: Bool = true) -> [WindowItem] {
+    /// The keyboard path only reads cached items and the current MRU history.
+    private func immediateWindowItems() -> [WindowItem] {
         guard !cachedItems.isEmpty else { return [] }
-        let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let ids = Set(rows.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
         let settings = localSettingsItems().first
-        let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-        let live = cachedItems.filter {
-            livePIDs.contains($0.pid) && !$0.application.isTerminated && !$0.isLocalSettings && ($0.windowID.map(ids.contains) ?? true)
+        var items = cachedItems.compactMap { item -> WindowItem? in
+            if item.isLocalSettings { return settings }
+            return item.application.isTerminated ? nil : item
         }
-        let liveWindows = Dictionary(grouping: live.filter { !$0.isApplicationEntry }, by: \.pid)
-        var items: [WindowItem] = []
-        var seen = Set<String>()
-        for old in cachedItems where livePIDs.contains(old.pid) && !old.application.isTerminated {
-            let item: WindowItem?
-            if old.isLocalSettings { item = settings }
-            else {
-                let titles = (liveWindows[old.pid] ?? []).map(\.title)
-                let includesReopen = old.policy.shouldIncludeApplicationEntry(
-                    isRegular: old.application.activationPolicy == .regular, windowTitles: titles)
-                if old.isApplicationEntry { item = includesReopen ? old : nil }
-                else if let current = live.first(where: { $0.key == old.key }) { item = current }
-                else if includesReopen, old.isPrimaryWindow || old.policy.primaryWindowTitles.isEmpty {
-                    item = old.applicationReopenEntry
-                } else { item = nil }
-            }
-            if let item, seen.insert(item.key).inserted { items.append(item) }
-        }
-        if let settings, seen.insert(settings.key).inserted { items.append(settings) }
-        let windowCounts = Dictionary(grouping: items.filter { !$0.isApplicationEntry }, by: \.pid).mapValues(\.count)
-        items = items.enumerated().sorted { left, right in
-            let leftDate = displayRecency.date(key: left.element.key, pid: left.element.pid,
-                isApplication: left.element.isApplicationEntry, prefersPrimary: left.element.isPrimaryWindow, observedAt: left.element.lastUsedAt,
-                isOnlyWindow: !left.element.isApplicationEntry && windowCounts[left.element.pid] == 1)
-            let rightDate = displayRecency.date(key: right.element.key, pid: right.element.pid,
-                isApplication: right.element.isApplicationEntry, prefersPrimary: right.element.isPrimaryWindow, observedAt: right.element.lastUsedAt,
-                isOnlyWindow: !right.element.isApplicationEntry && windowCounts[right.element.pid] == 1)
-            return leftDate == rightDate ? left.offset < right.offset : leftDate > rightDate
-        }.map(\.element)
-        let foregroundPID = switcher.panel.isVisible ? sessionSourcePID : NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let foregroundPID {
-            let firstKnown = rows.first { row in
-                (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == foregroundPID &&
-                (row[kCGWindowIsOnscreen as String] as? Bool) == true &&
-                items.contains { $0.windowID == (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
-            }
-            let frontID = (firstKnown?[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        if let settings, !items.contains(where: \.isLocalSettings) { items.append(settings) }
+        let counts = Dictionary(grouping: items.filter { !$0.isApplicationEntry }, by: \.pid).mapValues(\.count)
+        items = items.map { item in
+            let date = displayRecency.date(key: item.key, pid: item.pid, isApplication: item.isApplicationEntry,
+                prefersPrimary: item.isPrimaryWindow, observedAt: item.lastUsedAt,
+                isOnlyWindow: !item.isApplicationEntry && counts[item.pid] == 1)
+            return (item, date)
+        }.sorted { $0.1 > $1.1 }.map(\.0)
+        if let foregroundPID = sessionSourcePID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            let frontID = snapshot?.frontWindow(pid: foregroundPID, among: items)?.windowID
             let observedIndex = observedFocus[foregroundPID].flatMap { focus in
                 items.firstIndex {
                     $0.pid == foregroundPID && $0.key == focus.key &&
@@ -535,7 +555,7 @@ final class AppController: NSObject {
             })
             if let index { items.insert(items.remove(at: index), at: 0) }
         }
-        return applyFilters ? items.filter { ApplicationFilters.shared.allows($0) } : items
+        return ApplicationFilters.shared.visibleItems(items)
     }
 
     private func recordDisplayUse(_ item: WindowItem, at date: Date) {
@@ -548,23 +568,19 @@ final class AppController: NSObject {
         // only update history, so window scanning cannot delay the panel handoff.
     }
 
+    private func cachedForegroundWindow(pid: pid_t) -> WindowItem? {
+        if let observed = observedFocus[pid],
+           let item = cachedItems.first(where: { $0.pid == pid && $0.key == observed.key &&
+               $0.canRepresentForegroundWindow && !$0.minimized }) { return item }
+        return snapshot?.frontWindow(pid: pid, among: cachedItems)
+    }
+
     private func recordForegroundWindowUse() {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let front = rows.first { row in
-            (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier &&
-            cachedItems.contains { $0.windowID == (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
-        }
-        let id = (front?[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-        let observed = observedFocus[app.processIdentifier].flatMap { focus in
-            cachedItems.first { $0.pid == app.processIdentifier && $0.key == focus.key &&
-                ($0.windowID.map { knownID in rows.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == knownID } } ?? false) }
-        }
-        let frontItem = id.flatMap { id in cachedItems.first { $0.pid == app.processIdentifier && $0.windowID == id } }
-        if let item = observed ?? frontItem, catalog.shouldRecordWindowUse(item) {
-            recordDisplayUse(item, at: Date())
-        }
+              app.bundleIdentifier != Bundle.main.bundleIdentifier,
+              let item = cachedForegroundWindow(pid: app.processIdentifier),
+              catalog.shouldRecordWindowUse(item) else { return }
+        recordDisplayUse(item, at: Date())
     }
 
     private func initialSelectionIndex(in items: [WindowItem], steps: Int) -> Int {
