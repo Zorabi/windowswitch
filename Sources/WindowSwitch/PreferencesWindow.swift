@@ -308,7 +308,8 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             }
         let browse = ProductButton("打开窗口列表", kind: .primary) { [weak self] in self?.onSearch?() }
         let options = PanelAppearance()
-        let slider = TransparencySlider(value: Double(options.transparency), minValue: 0, maxValue: 85,
+        let slider = TransparencySlider(value: Double(options.transparency), minValue: 0,
+                                        maxValue: Double(PanelAppearance.maximumTransparency),
                                         target: self, action: #selector(changeTransparency(_:)))
         slider.isContinuous = true
         slider.focusRingType = .none
@@ -330,7 +331,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             glassDescription = "系统已开启“降低透明度”，面板将保持不透明。"
         } else if #available(macOS 26.0, *) {
-            glassDescription = "调整切换面板的背景，文字和图标保持清晰。"
+            glassDescription = "面板使用系统玻璃材质，选中条随选择移动。"
         } else {
             glassDescription = "当前系统使用磨砂玻璃背景。"
         }

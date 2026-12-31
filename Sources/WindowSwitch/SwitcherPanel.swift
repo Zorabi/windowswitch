@@ -12,6 +12,28 @@ private final class SwitchPanel: NSPanel {
 
 private final class WindowTable: NSTableView {
     var onMouseSelection: (() -> Void)?
+    private(set) var glassSelection: GlassSelection?
+
+    func useGlass(_ enabled: Bool) {
+        let previous = glassSelection
+        if enabled {
+            if glassSelection == nil { glassSelection = GlassSelection() }
+            glassSelection?.setInteractionEnabled(!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        } else {
+            glassSelection?.detach()
+            glassSelection = nil
+        }
+        if previous !== glassSelection {
+            enumerateAvailableRowViews { view, _ in view.needsDisplay = true }
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let resized = frame.width != newSize.width
+        super.setFrameSize(newSize)
+        if resized { glassSelection?.update(in: self, animated: false) }
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         let hit = row(at: convert(event.locationInWindow, from: nil))
@@ -21,6 +43,7 @@ private final class WindowTable: NSTableView {
 }
 
 private final class WindowRow: NSTableRowView {
+    weak var table: WindowTable?
     private var tracking: NSTrackingArea?
     private var hovered = false
 
@@ -58,6 +81,7 @@ private final class WindowRow: NSTableRowView {
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
+        guard table?.glassSelection == nil else { return }
         ProductStyle.accent.withAlphaComponent(0.14).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 2), xRadius: 10, yRadius: 10).fill()
     }
@@ -359,6 +383,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             }
             appearance = current
             background.apply(appearance, to: panel)
+            table.useGlass(background.usesGlass)
             pinned = searching
             savedWindowKey = nil
             savedWindowGroups.removeAll()
@@ -688,6 +713,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         table.scrollRowToVisible(row)
     }
 
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        table.glassSelection?.update(in: table, animated: panel.isVisible && !closing)
+    }
+
     func commit() {
         guard let row = selectedRow, !loading, !closing, !tabsLoading else { return }
         switch row {
@@ -764,13 +793,18 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
             table.scrollRowToVisible(row)
         } else { table.deselectAll(nil) }
+        table.glassSelection?.update(in: table, animated: false)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { list.rows.count }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         list.rows.indices.contains(row) ? list.rows[row].height : 64
     }
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { WindowRow() }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let view = WindowRow()
+        view.table = table
+        return view
+    }
 
     private func highlight(_ field: NSTextField, text: String, ranges: [NSRange]) {
         if ranges.isEmpty { field.stringValue = text; return }

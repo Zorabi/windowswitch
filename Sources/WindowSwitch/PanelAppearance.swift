@@ -5,6 +5,7 @@ import AppKit
 struct PanelAppearance: Equatable {
     static let glassKey = "panelGlass"
     static let transparencyKey = "panelTransparency"
+    static let maximumTransparency = 85
     static let magnifyKey = "panelMagnifies"
     let glass: Bool
     let transparency: Int
@@ -12,61 +13,145 @@ struct PanelAppearance: Equatable {
 
     init(defaults: UserDefaults = .standard) {
         glass = defaults.bool(forKey: Self.glassKey)
-        transparency = min(85, max(0, defaults.object(forKey: Self.transparencyKey) as? Int ?? 60))
+        transparency = min(Self.maximumTransparency, max(0, defaults.object(forKey: Self.transparencyKey) as? Int ?? 60))
         magnify = defaults.object(forKey: Self.magnifyKey) as? Bool ?? true
+    }
+
+    func glassStrength(reduceTransparency: Bool) -> CGFloat {
+        // At the top of the slider AppKit alone controls tint, refraction and contrast.
+        glass && !reduceTransparency ? CGFloat(transparency) / CGFloat(Self.maximumTransparency) : 0
     }
 }
 
-/// Keep AppKit's window silhouette and text opacity. Only the backing material changes.
+/// The window and text remain fully opaque when transparency is reduced.
 final class PanelBackground: NSView {
+    private static let radius: CGFloat = 26
     let surface = SurfaceView()
-    private var glass: NSView?
-    private var lastTransparency: Int?
+    var usesGlass: Bool { backdrop != nil }
+    private var backdrop: NSView?
+    private var lastStrength: CGFloat?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        surface.radius = 0
-        surface.fill = .windowBackgroundColor
         ProductStyle.pin(surface, in: self)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func apply(_ options: PanelAppearance, to panel: NSPanel) {
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let transparency = options.glass && !reduce ? options.transparency : 0
-        guard lastTransparency != transparency else { return }
-        lastTransparency = transparency
-        if transparency > 0, glass == nil {
-            let backdrop = makeBackdrop()
-            addSubview(backdrop, positioned: .below, relativeTo: surface)
-            backdrop.frame = bounds
-            backdrop.autoresizingMask = [.width, .height]
-            glass = backdrop
+        let workspace = NSWorkspace.shared
+        let strength = options.glassStrength(reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency)
+        let enabled = strength > 0
+        if enabled != usesGlass {
+            surface.removeFromSuperview()
+            backdrop?.removeFromSuperview()
+            backdrop = nil
+            panel.isOpaque = !enabled
+            panel.backgroundColor = enabled ? .clear : .windowBackgroundColor
+            if enabled {
+                let view = makeBackdrop()
+                view.autoresizingMask = [.width, .height]
+                addSubview(view)
+                backdrop = view
+            } else {
+                ProductStyle.pin(surface, in: self)
+            }
         }
-        if transparency == 0 { glass?.removeFromSuperview(); glass = nil }
-        panel.isOpaque = transparency == 0
-        panel.backgroundColor = transparency == 0 ? .windowBackgroundColor : .clear
-        surface.radius = transparency == 0 ? 0 : 18
-        surface.fill = NSColor.windowBackgroundColor.withAlphaComponent(1 - CGFloat(transparency) / 100)
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *), let glass = backdrop as? NSGlassEffectView {
+            glass.effectIsInteractive = !workspace.accessibilityDisplayShouldReduceMotion
+        }
+        #endif
+        guard strength != lastStrength else { return }
+        lastStrength = strength
+        surface.radius = enabled ? Self.radius : 0
+        surface.fill = NSColor.windowBackgroundColor.withAlphaComponent(1 - strength)
         surface.needsDisplay = true
     }
 
     private func makeBackdrop() -> NSView {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
+            let glass = NSGlassEffectView(frame: bounds)
             glass.style = .regular
-            glass.cornerRadius = 18
-            glass.contentView = NSView()
+            glass.cornerRadius = Self.radius
+            // Keep our constraints independent of the sizing policy AppKit applies to contentView.
+            let content = NSView(frame: bounds)
+            glass.contentView = content
+            ProductStyle.pin(surface, in: content)
             return glass
         }
         #endif
-        let blur = NSVisualEffectView()
+        let blur = NSVisualEffectView(frame: bounds)
         blur.blendingMode = .behindWindow
         blur.material = .popover
         blur.state = .active
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = Self.radius
+        blur.layer?.masksToBounds = true
+        ProductStyle.pin(surface, in: blur)
         return blur
+    }
+}
+
+/// One native glass view follows the selection. The table keeps owning clicks and row navigation.
+final class GlassSelection {
+    private let lens: NSView
+
+    init?() {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .clear
+            glass.cornerRadius = 18
+            glass.tintColor = ProductStyle.accent.withAlphaComponent(0.27)
+            glass.autoresizingMask = [.width]
+            glass.contentView = NSView()
+            glass.setAccessibilityElement(false)
+            lens = glass
+            return
+        }
+        #endif
+        return nil
+    }
+
+    func setInteractionEnabled(_ enabled: Bool) {
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) {
+            (lens as? NSGlassEffectView)?.effectIsInteractive = enabled
+        }
+        #endif
+    }
+
+    func detach() { lens.removeFromSuperview() }
+
+    func update(in table: NSTableView, animated: Bool) {
+        let row = table.selectedRow
+        guard row >= 0, row < table.numberOfRows else { detach(); return }
+        let frame = table.rect(ofRow: row).insetBy(dx: 4, dy: 2)
+        let previous = lens.frame
+        let attached = lens.superview === table
+        if !attached { table.addSubview(lens, positioned: .below, relativeTo: nil) }
+        // Never float over unrelated results during filtering, grouping or wraparound.
+        if animated, attached, previous.size == frame.size, previous.midY != frame.midY,
+           abs(previous.midY - frame.midY) <= table.rowHeight + table.intercellSpacing.height + 1,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let duration = 0.155
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.21, 0.85, 0.25, 1.08)
+                lens.animator().frame = frame
+            }
+            // Only the glass stretches. Icons, text and the target row stay in place.
+            let stretch = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            stretch.values = [1, 1.15, 1]
+            stretch.duration = duration
+            stretch.calculationMode = .cubic
+            lens.layer?.add(stretch, forKey: "stretch")
+        } else {
+            lens.layer?.removeAnimation(forKey: "stretch")
+            lens.frame = frame
+        }
     }
 }
 
