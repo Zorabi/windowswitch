@@ -50,7 +50,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
     private var recording = false
     private var commitOnRelease = false
     private var suspendedForSwitcher = false
-    private let statisticsValues = (0..<6).map { _ in ProductStyle.label("—", size: 25, weight: .medium) }
+    private let statisticsValues = (0..<10).map { _ in ProductStyle.label("—", size: 25, weight: .medium) }
     private let statisticsReturnFailures = ProductStyle.label("0", size: 14, weight: .medium)
     private let statisticsReopens = ProductStyle.label("0", size: 14, weight: .medium)
     private let statisticsSince = ProductStyle.label("", size: 11, color: .secondaryLabelColor)
@@ -386,26 +386,33 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
 
         let durationHelp = "从确认切换到收到结果，包含焦点校验；不代表画面绘制完成时间，不包含自动返回。"
         let durations = ProductStyle.stack([
-            metric("平均", value: statisticsValues[3], size: 24, help: durationHelp),
-            metric("最近一次", value: statisticsValues[4], size: 24, help: durationHelp),
-            metric("最长", value: statisticsValues[5], size: 24, help: durationHelp)
-        ], vertical: false, spacing: 24)
+            metric("平均", value: statisticsValues[3], size: 20, help: durationHelp),
+            metric("最近一次", value: statisticsValues[4], size: 20, help: durationHelp),
+            metric("最长", value: statisticsValues[5], size: 20, help: durationHelp),
+            metric("P95", value: statisticsValues[6], size: 20, help: "最近最多 100 次成功切换中，至少 95% 的处理耗时不超过此值。")
+        ], vertical: false, spacing: 12)
         durations.distribution = .fillEqually
+        let stages = ProductStyle.stack([
+            metric("面板唤出 · P95", value: statisticsValues[7], size: 17, help: "从按下快捷键到面板显示调用返回，未测量屏幕实际出帧。"),
+            metric("应用激活 · P95", value: statisticsValues[8], size: 17, help: "从确认切换到系统激活调用返回。"),
+            metric("焦点确认 · P95", value: statisticsValues[9], size: 17, help: "从确认切换到校验焦点与窗口顺序成功。")
+        ], vertical: false, spacing: 16)
+        stages.distribution = .fillEqually
         let reset = ProductButton("清空统计", kind: .quiet) { [weak self] in self?.resetStatistics() }
         statisticsSince.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let footer = ProductStyle.stack([statisticsSince, reset], vertical: false, spacing: 16)
         refreshStatistics()
         return fit(ProductStyle.stack([
-            card([header, primary, divider(), secondary], spacing: 20),
-            card([ProductStyle.label("处理耗时", size: 14, weight: .semibold), durations,
-                  ProductStyle.label("仅统计主动切换 · 包含焦点校验", size: 11, color: .secondaryLabelColor)], spacing: 18),
+            card([header, primary, divider(), secondary], spacing: 12),
+            card([ProductStyle.label("处理耗时", size: 14, weight: .semibold), durations, divider(), stages,
+                  ProductStyle.label("仅统计主动切换 · P95 取各项最近 100 个有效样本，详见统计说明", size: 11, color: .secondaryLabelColor)], spacing: 9),
             footer
-        ], spacing: 18))
+        ], spacing: 12))
     }
 
     private func showStatisticsHelp() {
         guard let window, window.attachedSheet == nil else { return }
-        let sheet = ProductSheet(contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
+        let sheet = ProductSheet(contentRect: NSRect(x: 0, y: 0, width: 520, height: 588),
             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         sheet.title = "统计说明"
         sheet.titleVisibility = .hidden
@@ -435,8 +442,10 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             divider(),
             section("arrow.uturn.backward", "自动返回", "⌘W 关闭最后一个可见窗口后，自动回到最近使用的其他可见窗口。成功与失败分别计数。失败指已发起交接但未成功或未获确认；取消不计入。"),
             divider(),
-            section("stopwatch", "处理耗时", "从确认切换到收到结果，包含焦点校验。重开以请求返回或主窗口确认成功为准，不代表画面绘制完成时间。")
-        ], spacing: 16)
+            section("stopwatch", "处理耗时", "从确认切换到收到结果，包含焦点校验。重开以请求返回或主窗口确认成功为准。"),
+            divider(),
+            section("chart.bar", "P95 与分段耗时", "各项最近最多 100 个样本中，至少 95% 的耗时不超过此值。面板唤出从按键计到显示调用返回，未测量出帧。应用激活和焦点确认都从确认切换起算，不能相加。没有样本时显示横线。")
+        ], spacing: 12)
         let note = ProductStyle.label("还有可见窗口、关闭确认框或没有可用目标时，不触发自动返回。手动切换和系统自行交接不计入。", size: 11, color: .secondaryLabelColor)
         let body = fit(ProductStyle.stack([header, details, note], spacing: 20))
         let done = ProductButton("完成", kind: .primary) { [weak sheet] in
@@ -479,8 +488,11 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
                 guard let milliseconds else { return "—" }
                 return milliseconds < 1000 ? String(format: "%.1f ms", milliseconds) : String(format: "%.2f s", milliseconds / 1000)
             }
+            let timings = snapshot.timings
             let values = [count(snapshot.todaySwitches), count(snapshot.switches), count(snapshot.automaticReturns),
-                          duration(snapshot.averageMilliseconds), duration(snapshot.lastMilliseconds), duration(snapshot.longestMilliseconds)]
+                          duration(snapshot.averageMilliseconds), duration(snapshot.lastMilliseconds), duration(snapshot.longestMilliseconds),
+                          duration(timings?.total.p95), duration(timings?.panel.p95),
+                          duration(timings?.activation.p95), duration(timings?.focus.p95)]
             for (label, value) in zip(self.statisticsValues, values) { label.stringValue = value }
             self.statisticsReopens.stringValue = count(snapshot.reopens)
             self.statisticsReturnFailures.stringValue = count(snapshot.automaticReturnFailures)

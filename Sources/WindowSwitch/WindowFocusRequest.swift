@@ -113,8 +113,13 @@ final class WindowFocusRequest {
         let stages = self.stages
         let id = windowID
         lock.unlock()
+        let activation = stages.first { stage in
+            let phase = stage["phase"] as? String
+            return phase == "activation_returned" || phase == "legacy_activation_returned"
+        }?["elapsedMs"] as? Double
         SwitchStatistics.shared.record(origin: origin, isReopen: isReopen,
-                                       outcome: resolvedOutcome, milliseconds: milliseconds)
+                                       outcome: resolvedOutcome, milliseconds: milliseconds,
+                                       panel: panelLatency.map { $0 * 1000 }, activation: activation)
         let start = startedAt
         let filename = diagnosticFile
         Self.outputQueue.async { [pid, origin, panelLatency] in
@@ -127,11 +132,7 @@ final class WindowFocusRequest {
                 "isReopen": isReopen
             ]
             if let panelLatency { snapshot["keyToPanelMs"] = panelLatency * 1000 }
-            let activation = stages.first { stage in
-                let phase = stage["phase"] as? String
-                return phase == "activation_returned" || phase == "legacy_activation_returned"
-            }
-            snapshot["confirmToActivationMs"] = activation?["elapsedMs"]
+            snapshot["confirmToActivationMs"] = activation
             if resolvedOutcome == "confirmed" { snapshot["confirmToFocusMs"] = milliseconds }
             guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("dongx.windowswitch") else { return }
             do {
