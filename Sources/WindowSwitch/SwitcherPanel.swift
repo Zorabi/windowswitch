@@ -126,9 +126,9 @@ private final class WindowRow: NSTableRowView {
 }
 
 private final class GroupCell: NSTableCellView {
-    private let arrow = ProductStyle.symbol("chevron.down", size: 11, color: .secondaryLabelColor)
-    private let name = ProductStyle.label("", size: 12, weight: .semibold, color: .secondaryLabelColor)
-    private let count = ProductStyle.label("", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private let arrow = ProductStyle.symbol("chevron.down", size: 11, color: PanelColors.detail)
+    private let name = ProductStyle.label("", size: 12, weight: .semibold, color: PanelColors.detail)
+    private let count = ProductStyle.label("", size: 11, weight: .medium, color: PanelColors.detail)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -159,9 +159,9 @@ private final class GroupCell: NSTableCellView {
 
 private final class WindowCell: NSTableCellView {
     let icon = PanelIcon()
-    let title = ProductStyle.label("", size: 14, weight: .medium)
-    let detail = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
-    let badge = ProductStyle.label("", size: 10, weight: .medium, color: .secondaryLabelColor)
+    let title = ProductStyle.label("", size: 14, weight: .medium, color: PanelColors.title)
+    let detail = ProductStyle.label("", size: 12, color: PanelColors.detail)
+    let badge = ProductStyle.label("", size: 10, weight: .medium, color: PanelColors.detail)
     override init(frame: NSRect) {
         super.init(frame: frame)
         title.lineBreakMode = .byTruncatingTail
@@ -203,15 +203,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let search = SearchField()
     private let clearSearch = ProductButton("", kind: .quiet)
     private let table = WindowTable()
-    private let count = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
-    private let footer = ProductStyle.label("", size: 11, color: .secondaryLabelColor)
-    private let empty = ProductStyle.label("", size: 14, weight: .medium, color: .secondaryLabelColor)
-    private let emptyDetail = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
+    private let count = ProductStyle.label("", size: 12, color: PanelColors.detail)
+    private let footer = ProductStyle.label("", size: 11, color: PanelColors.detail)
+    private let empty = ProductStyle.label("", size: 14, weight: .medium, color: PanelColors.title)
+    private let emptyDetail = ProductStyle.label("", size: 12, color: PanelColors.detail)
     private let spinner = NSProgressIndicator()
     private var emptyStack: NSStackView!
     private var all: [WindowItem] = []
     private let background = PanelBackground()
-    private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: PanelColors.detail)
     private let groupButton = ProductButton("按应用分组", kind: .quiet)
     private let tabButton = ProductButton("浏览器标签", kind: .quiet)
     private let browser: BrowserTabProviding
@@ -274,13 +274,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         brand.widthAnchor.constraint(equalToConstant: 20).isActive = true
         brand.heightAnchor.constraint(equalToConstant: 20).isActive = true
         heading.font = .systemFont(ofSize: 14, weight: .semibold)
+        heading.textColor = PanelColors.title
+        search.textColor = PanelColors.title
         let header = ProductStyle.stack([brand, heading], vertical: false, spacing: 8)
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         count.alignment = .right
         count.maximumNumberOfLines = 1
         count.lineBreakMode = .byTruncatingTail
         search.placeholderAttributedString = NSAttributedString(string: "搜索窗口或应用", attributes: [
-            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.secondaryLabelColor
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: PanelColors.detail
         ])
         search.setAccessibilityLabel("搜索窗口或应用")
         search.focusRingType = .none
@@ -302,9 +304,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         search.delegate = self
         searchSurface.radius = 10
         searchSurface.fill = NSColor.labelColor.withAlphaComponent(0.055)
-        let magnifier = ProductStyle.symbol("magnifyingglass", size: 17, color: .secondaryLabelColor)
+        let magnifier = ProductStyle.symbol("magnifyingglass", size: 17, color: PanelColors.detail)
         clearSearch.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
-        clearSearch.contentTintColor = .secondaryLabelColor
+        clearSearch.contentTintColor = PanelColors.detail
         clearSearch.setAccessibilityLabel("清空搜索")
         clearSearch.onPress = { [weak self] in
             guard let self else { return }
@@ -331,6 +333,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             clearSearch.heightAnchor.constraint(equalToConstant: 26)
         ])
         for button in [groupButton, tabButton] {
+            button.selectedTintColor = PanelColors.emphasis
             button.font = .systemFont(ofSize: 12, weight: .medium)
             button.heightAnchor.constraint(equalToConstant: 28).isActive = true
             button.isHidden = true
@@ -614,7 +617,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         table.setAccessibilityLabel(showTabs ? "浏览器标签页" : "可切换的窗口")
         let prompt = showTabs ? "搜索网页标题、域名或浏览器" : "搜索窗口或应用"
         search.placeholderAttributedString = NSAttributedString(string: prompt, attributes: [
-            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.secondaryLabelColor
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: PanelColors.detail
         ])
         search.setAccessibilityLabel(prompt)
     }
@@ -854,15 +857,6 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if let glass {
             background.layoutSubtreeIfNeeded()
             glass.transition(in: table, from: start, loading: tabsLoading)
-            let reveal = CABasicAnimation(keyPath: "opacity")
-            reveal.fromValue = 0
-            reveal.toValue = 1
-            reveal.duration = 0.14
-            if list.rows.isEmpty {
-                emptyStack.layer?.add(reveal, forKey: "reveal")
-            } else {
-                table.enumerateAvailableRowViews { view, _ in view.layer?.add(reveal, forKey: "reveal") }
-            }
         } else {
             table.glassSelection?.update(in: table, animated: false)
         }
@@ -887,7 +881,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let value = NSMutableAttributedString(string: text, attributes: [
             .font: field.font ?? NSFont.systemFont(ofSize: 14), .foregroundColor: field.textColor ?? .labelColor
         ])
-        for range in ranges { value.addAttribute(.foregroundColor, value: ProductStyle.accent, range: range) }
+        for range in ranges {
+            value.addAttributes([.foregroundColor: PanelColors.emphasis, .backgroundColor: PanelColors.matchBackground],
+                                range: range)
+        }
         field.attributedStringValue = value
     }
 

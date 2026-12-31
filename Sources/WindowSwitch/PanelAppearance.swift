@@ -2,6 +2,38 @@
 // Copyright (c) 2026 dongx.
 import AppKit
 
+enum PanelColors {
+    // Resolve the backdrop in the same appearance as the text, even when the
+    // panel has been cached across a theme change. Leave some tint at 85%.
+    static func backdrop(strength: CGFloat) -> NSColor {
+        guard strength > 0 else { return .windowBackgroundColor }
+        return NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let minimumTint: CGFloat = dark ? 0.31 : 0.23
+            return NSColor(white: dark ? 0.035 : 0.985, alpha: 1 - strength * (1 - minimumTint))
+        }
+    }
+
+    static let title = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
+    }
+    static let detail = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.90)
+            : NSColor.black.withAlphaComponent(0.82)
+    }
+    static let emphasis = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.91, green: 0.95, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 0.02, green: 0.08, blue: 0.28, alpha: 1)
+    }
+    static let matchBackground = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.18, green: 0.30, blue: 0.72, alpha: 0.72)
+            : NSColor(srgbRed: 0.73, green: 0.83, blue: 1, alpha: 0.80)
+    }
+}
+
 struct PanelAppearance: Equatable {
     static let glassKey = "panelGlass"
     static let transparencyKey = "panelTransparency"
@@ -18,7 +50,6 @@ struct PanelAppearance: Equatable {
     }
 
     func glassStrength(reduceTransparency: Bool) -> CGFloat {
-        // At the top of the slider AppKit alone controls tint, refraction and contrast.
         glass && !reduceTransparency ? CGFloat(transparency) / CGFloat(Self.maximumTransparency) : 0
     }
 }
@@ -65,7 +96,7 @@ final class PanelBackground: NSView {
         guard strength != lastStrength else { return }
         lastStrength = strength
         surface.radius = enabled ? Self.radius : 0
-        surface.fill = NSColor.windowBackgroundColor.withAlphaComponent(1 - strength)
+        surface.fill = PanelColors.backdrop(strength: strength)
         surface.needsDisplay = true
     }
 

@@ -24,6 +24,29 @@ final class PanelEffectsTests: XCTestCase {
     }
 
     @MainActor
+    func testCachedGlassColorsKeepOppositeForegroundAndBackdropAcrossThemes() async throws {
+        _ = NSApplication.shared
+        let strongest = PanelColors.backdrop(strength: 1)
+        let standard = PanelColors.backdrop(strength: 60.0 / 85)
+        for name: NSAppearance.Name in [.aqua, .darkAqua, .vibrantLight, .vibrantDark, .aqua] {
+            let theme = try XCTUnwrap(NSAppearance(named: name))
+            let dark = name == .darkAqua || name == .vibrantDark
+            theme.performAsCurrentDrawingAppearance {
+                guard let tint = strongest.usingColorSpace(.sRGB), let base = standard.usingColorSpace(.sRGB)
+                else { return XCTFail("Could not resolve glass colors") }
+                XCTAssertGreaterThan(tint.alphaComponent, 0.2)
+                XCTAssertLessThan(tint.alphaComponent, base.alphaComponent)
+                XCTAssertEqual(tint.greenComponent < 0.5, dark)
+                for color in [PanelColors.title, PanelColors.detail, PanelColors.emphasis] {
+                    guard let ink = color.usingColorSpace(.sRGB) else { return XCTFail("Could not resolve text color") }
+                    XCTAssertEqual(ink.greenComponent > 0.5, dark)
+                    XCTAssertGreaterThan(ink.alphaComponent, 0.8)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testSurfaceStillFillsResizedPanelAfterSwitchingMaterials() async throws {
         _ = NSApplication.shared
         let frame = NSRect(x: 0, y: 0, width: 700, height: 548)

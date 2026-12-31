@@ -63,6 +63,7 @@ final class SurfaceView: NSView {
 final class ProductButton: NSButton {
     enum Kind { case primary, secondary, quiet, navigation }
     var kind: Kind = .secondary
+    var selectedTintColor: NSColor = ProductStyle.accent
     var selected = false { didSet { needsDisplay = true; setAccessibilityValue(selected ? 1 : 0) } }
     var onPress: (() -> Void)?
     private var hovered = false
@@ -141,7 +142,7 @@ final class ProductButton: NSButton {
             }
         } else if selected {
             background = ProductStyle.accent.withAlphaComponent(active ? 0.20 : 0.12)
-            contentTintColor = ProductStyle.accent
+            contentTintColor = selectedTintColor
         } else {
             background = active ? NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.12 : 0.07)
                 : (kind == .secondary ? NSColor.labelColor.withAlphaComponent(0.05) : .clear)
