@@ -76,4 +76,33 @@ final class SearchAndGroupingTests: XCTestCase {
         XCTAssertNil(filtered.selection(preserving: "w2", fallback: 0))
         XCTAssertNil(filtered.next(from: -1, reverse: true))
     }
+
+    func testSameTitleWindowsStayDistinctAndHaveExtraContext() {
+        var one = window("测试", "同一文件", id: 41)
+        var two = window("测试", "同一文件", id: 42)
+        let entries = SwitcherEntry.windows([one, two])
+        XCTAssertNotEqual(entries[0].detail, entries[1].detail)
+        XCTAssertEqual(SwitcherEntry.windows([one]).first?.detail, "测试")
+        one.screenName = "主屏幕"
+        two.screenName = "副屏幕"
+        let screens = SwitcherEntry.windows([one, two])
+        XCTAssertTrue(screens[0].detail.contains("主屏幕"))
+        XCTAssertTrue(screens[1].detail.contains("副屏幕"))
+        XCTAssertFalse(screens[0].detail.contains("#"))
+    }
+
+    func testDisplayHintsCannotChangeApplicationRankOrMatch() {
+        let items = [window("Safari", "报表", id: 4), window("Safari", "报表", id: 5), window("Safari", "收件箱", id: 6)]
+        let entries = SwitcherEntry.windows(items)
+        let result = SwitcherList(entries: entries, query: "Safari", index: .init(), grouped: false, collapsed: [])
+        XCTAssertEqual(result.rows.map(\.key), items.map(\.key))
+        XCTAssertEqual(SwitcherList(entries: entries, query: "980", index: .init(), grouped: false, collapsed: []).count, 0)
+    }
+
+    func testSpanningWindowUsesLargestIntersection() {
+        let screens = [("left", CGRect(x: -800, y: 0, width: 800, height: 500)),
+                       ("right", CGRect(x: 0, y: 0, width: 1300, height: 900))]
+        XCTAssertEqual(ScreenWindow.screenName(for: CGRect(x: -200, y: 100, width: 950, height: 300), screens: screens), "right")
+        XCTAssertNil(ScreenWindow.screenName(for: CGRect(x: -1600, y: 100, width: 200, height: 100), screens: screens))
+    }
 }

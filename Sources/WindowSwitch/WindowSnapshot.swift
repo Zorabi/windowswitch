@@ -27,6 +27,16 @@ struct ScreenWindow {
     // Include confirmation dialogs and other uncached windows when checking Cmd+W.
     var blocksAutomaticReturn: Bool { alpha > 0.05 && bounds.width >= 70 && bounds.height >= 70 }
 
+    static func screenName(for window: CGRect, screens: [(String, CGRect)]) -> String? {
+        var best: (name: String, area: CGFloat)?
+        for (name, frame) in screens {
+            let overlap = frame.intersection(window)
+            let area = overlap.width * overlap.height
+            if !overlap.isEmpty && area > (best?.area ?? 0) { best = (name, area) }
+        }
+        return best?.name
+    }
+
     static func read() -> [ScreenWindow]? {
         dispatchPrecondition(condition: .notOnQueue(.main))
         let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],

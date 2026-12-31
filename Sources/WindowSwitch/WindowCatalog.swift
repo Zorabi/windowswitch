@@ -15,6 +15,7 @@ struct WindowItem {
     let title: String
     let minimized: Bool
     let size: CGSize
+    var screenName: String?
     var isLocalSettingsReopen = false
     var lastUsedAt = Date.distantPast
 

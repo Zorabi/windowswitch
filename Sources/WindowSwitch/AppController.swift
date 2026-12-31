@@ -533,10 +533,21 @@ final class AppController: NSObject {
         catalog.load(additionalItems: localSettingsItems()) { [weak self] items, snapshot, reliable in
             guard let self else { return }
             let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-            let items = items.filter { livePIDs.contains($0.pid) && !$0.application.isTerminated }
+            var items = items.filter { livePIDs.contains($0.pid) && !$0.application.isTerminated }
+            if NSScreen.screens.count > 1, let snapshot {
+                let screens = NSScreen.screens.compactMap { screen -> (String, CGRect)? in
+                    guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+                    return (screen.localizedName, CGDisplayBounds(id.uint32Value))
+                }
+                let visible = Dictionary(snapshot.visible.map { ($0.id, $0) }, uniquingKeysWith: { front, _ in front })
+                for index in items.indices {
+                    guard let id = items[index].windowID, let window = visible[id], window.pid == items[index].pid else { continue }
+                    items[index].screenName = ScreenWindow.screenName(for: window.bounds, screens: screens)
+                }
+            }
             let stable = self.cachedItems.elementsEqual(items) {
                 $0.key == $1.key && $0.title == $1.title && $0.minimized == $1.minimized &&
-                    $0.size == $1.size
+                    $0.size == $1.size && $0.screenName == $1.screenName
             }
             self.refreshPolicy.didScan(unchanged: stable, reliable: reliable)
             if let snapshot, !self.acceptSnapshot(snapshot), let newer = self.snapshot {

@@ -14,7 +14,7 @@ struct SwitcherEntry {
     let group: String
     var match = SearchMatch()
 
-    init(_ item: WindowItem) {
+    init(_ item: WindowItem, suffix: String = "") {
         target = item
         key = item.key
         application = item.application
@@ -22,12 +22,38 @@ struct SwitcherEntry {
         group = item.application.bundleIdentifier ?? "pid:\(item.pid)"
         title = item.title
         searchableDetail = item.isApplicationEntry && !item.isLocalSettings ? item.policy.applicationEntryDetail : item.appName
-        detail = searchableDetail
+        detail = searchableDetail + suffix
         badge = item.isApplicationEntry ? "重新打开" : (item.minimized ? "已最小化" : "")
     }
 
     static func windows(_ items: [WindowItem]) -> [SwitcherEntry] {
-        items.map { SwitcherEntry($0) }
+        // Only repeat titles need extra context. Never merge two different AX targets.
+        struct Label: Hashable { let app: String; let title: String }
+        let duplicates = Dictionary(grouping: items.indices.filter { !items[$0].isApplicationEntry }) {
+            Label(app: items[$0].appName, title: items[$0].title)
+        }.values.filter { $0.count > 1 }
+        var suffixes = [Int: String]()
+        for peers in duplicates {
+            let descriptions = peers.map { index -> String in
+                let item = items[index]
+                var parts: [String] = []
+                if let screen = item.screenName { parts.append(screen) }
+                if item.size.width > 0, item.size.height > 0 {
+                    parts.append("\(Int(item.size.width)) × \(Int(item.size.height))")
+                }
+                return parts.joined(separator: " · ")
+            }
+            let counts = Dictionary(grouping: descriptions, by: { $0 }).mapValues(\.count)
+            for (position, index) in peers.enumerated() {
+                let description = descriptions[position]
+                var suffix = description.isEmpty ? "" : " · " + description
+                if counts[description, default: 0] > 1 {
+                    suffix += " · " + (items[index].windowID.map { "#\($0)" } ?? "窗口 \(position + 1)")
+                }
+                suffixes[index] = suffix
+            }
+        }
+        return items.indices.map { SwitcherEntry(items[$0], suffix: suffixes[$0] ?? "") }
     }
 }
 
