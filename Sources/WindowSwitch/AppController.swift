@@ -14,6 +14,9 @@ final class AppController: NSObject {
     private var timer: Timer?
     private var activationObserver: NSObjectProtocol?
     private var terminationObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var refreshPolicy = RefreshPolicy()
+    private var refreshPending = false
     private var session: UUID?
     private var sessionSourcePID: pid_t?
     private var loading = false
@@ -57,6 +60,14 @@ final class AppController: NSObject {
         }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "窗序")
+        catalog.onWindowListChanged = { [weak self] in self?.scheduleActivationRefresh() }
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.didWakeNotification] {
+            workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.scheduleActivationRefresh() })
+        }
         catalog.onWindowFocused = { [weak self] item, date in
             self?.recordDisplayUse(item, at: date)
         }
@@ -106,7 +117,8 @@ final class AppController: NSObject {
             }
             self.recordForegroundWindowUse()
             self.catalog.noteFocusedWindow()
-            self.scheduleActivationRefresh()
+            // Opening our own search panel already requested a fresh catalog.
+            if self.session == nil || !NSApp.isActive { self.scheduleActivationRefresh() }
             if !self.switcher.panel.isVisible { self.preferences?.restoreAfterSwitcher() }
         }
         terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -138,6 +150,8 @@ final class AppController: NSObject {
         catalog.cancelPendingFocus()
         keyboard.stop()
         timer?.invalidate()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
         if let recorder { NSEvent.removeMonitor(recorder) }
@@ -158,7 +172,7 @@ final class AppController: NSObject {
             keyboard.stop()
             if !trusted { cancel() }
         }
-        if trusted, session == nil, recorder == nil { refreshWindowSnapshot() }
+        if trusted, session == nil, recorder == nil { refreshWindowSnapshot(force: refreshPending) }
         preferences?.update(trusted: trusted, enabled: !paused, ready: ready, shortcut: keyboard.shortcut.label, searchShortcut: keyboard.searchShortcut.label, commitOnRelease: keyboard.commitOnRelease)
     }
 
@@ -461,10 +475,19 @@ final class AppController: NSObject {
 
     private func scheduleActivationRefresh() {
         activationRefresh?.cancel()
-        guard session == nil else { return }
+        guard trusted else { return }
         let refresh = DispatchWorkItem { [weak self] in
-            guard let self, self.session == nil else { return }
-            self.refreshWindowSnapshot(force: true)
+            guard let self else { return }
+            if self.scanInFlight || (self.session != nil && !self.searchPinned) {
+                self.refreshPending = true
+                return
+            }
+            if let active = self.session {
+                self.refreshWindowSnapshot(force: true) { [weak self] items in
+                    guard let self, self.session == active, self.searchPinned, !self.loading else { return }
+                    self.switcher.updateItems(items)
+                }
+            } else { self.refreshWindowSnapshot(force: true) }
         }
         activationRefresh = refresh
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: refresh)
@@ -504,12 +527,18 @@ final class AppController: NSObject {
         guard trusted else { return }
         if let completion { scanWaiters.append(completion) }
         guard !scanInFlight else { return }
-        guard force || Date().timeIntervalSince(lastScan) >= 3 else { return }
+        guard force || Date().timeIntervalSince(lastScan) >= refreshPolicy.interval else { return }
+        refreshPending = false
         scanInFlight = true
-        catalog.load(additionalItems: localSettingsItems()) { [weak self] items, snapshot in
+        catalog.load(additionalItems: localSettingsItems()) { [weak self] items, snapshot, reliable in
             guard let self else { return }
             let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
             let items = items.filter { livePIDs.contains($0.pid) && !$0.application.isTerminated }
+            let stable = self.cachedItems.elementsEqual(items) {
+                $0.key == $1.key && $0.title == $1.title && $0.minimized == $1.minimized &&
+                    $0.size == $1.size
+            }
+            self.refreshPolicy.didScan(unchanged: stable, reliable: reliable)
             if let snapshot, !self.acceptSnapshot(snapshot), let newer = self.snapshot {
                 self.cachedItems = newer.reconcile(items)
             } else {
@@ -519,6 +548,7 @@ final class AppController: NSObject {
             self.observedFocus = self.observedFocus.filter { livePIDs.contains($0.key) }
             self.lastScan = Date()
             self.scanInFlight = false
+            if self.refreshPending { self.scheduleActivationRefresh() }
             let waiters = self.scanWaiters
             self.scanWaiters.removeAll()
             if !waiters.isEmpty {

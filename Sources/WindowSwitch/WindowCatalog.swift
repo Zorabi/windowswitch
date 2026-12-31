@@ -93,6 +93,9 @@ enum AXRead {
 }
 
 final class WindowCatalog {
+    var onWindowListChanged: (() -> Void)?
+    private var scanDiagnostics = ScanDiagnostics()
+    private var observedWindows: [String: AXUIElement] = [:]
     var onWindowFocused: ((WindowItem, Date) -> Void)?
     private let queue = DispatchQueue(label: "dongx.windowswitch.windows", qos: .userInitiated)
     private let windowCommandQueue = DispatchQueue(label: "dongx.windowswitch.window-commands", qos: .userInteractive)
@@ -135,14 +138,39 @@ final class WindowCatalog {
         let source = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(source, 0.25)
         let context = Unmanaged.passUnretained(self).toOpaque()
-        for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification] {
+        for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification,
+                             kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification] {
             _ = AXObserverAddNotification(observer, source, notification as CFString, context)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         observers[pid] = observer
     }
 
+    // Application-wide destruction events also fire for ordinary controls and web content.
+    // Register once per actual window, on the catalog queue.
+    private func observeDestruction(of item: WindowItem) {
+        guard let observer = observers[item.pid], let element = item.element else { return }
+        if let previous = observedWindows[item.key], CFEqual(previous, element) { return }
+        let result = AXObserverAddNotification(observer, element, kAXUIElementDestroyedNotification as CFString,
+                                               Unmanaged.passUnretained(self).toOpaque())
+        if result != .cannotComplete { observedWindows[item.key] = element }
+    }
+
     private func noteWindowEvent(_ element: AXUIElement, notification: String) {
+        if notification == kAXUIElementDestroyedNotification {
+            queue.async { [self] in
+                guard let key = observedWindows.first(where: { CFEqual($0.value, element) })?.key else { return }
+                observedWindows.removeValue(forKey: key)
+                if let cachedElement = cached[key]?.element, CFEqual(cachedElement, element) {
+                    cached.removeValue(forKey: key)
+                }
+            }
+            onWindowListChanged?()
+            return
+        }
+        if [kAXWindowCreatedNotification, kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification].contains(notification) {
+            onWindowListChanged?()
+        }
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success,
               let app = NSRunningApplication(processIdentifier: pid) else { return }
@@ -214,7 +242,7 @@ final class WindowCatalog {
         queue.async { [self] in recency.recordWindow(key: key, pid: pid, isPrimary: false, at: now) }
     }
 
-    func load(additionalItems: [WindowItem] = [], completion: @escaping ([WindowItem], WindowSnapshot?) -> Void) {
+    func load(additionalItems: [WindowItem] = [], completion: @escaping ([WindowItem], WindowSnapshot?, Bool) -> Void) {
         queue.async { [self] in
             let apps = NSWorkspace.shared.runningApplications.filter { app in
                 guard !app.isTerminated, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return false }
@@ -222,6 +250,7 @@ final class WindowCatalog {
                 return app.activationPolicy == .regular || policy.includesNonRegularApplication
             }
             let snapshot = WindowSnapshot.read()
+            var reliable = snapshot?.liveIDs != nil
             let visible = snapshot?.visible ?? []
             let byPID = Dictionary(grouping: visible, by: \.pid)
             var order: [CGWindowID: Int] = [:]
@@ -236,6 +265,8 @@ final class WindowCatalog {
                 AXUIElementSetMessagingTimeout(source, policy.discoversAdditionalWindows ? 1.0 : 0.25)
                 var raw: CFTypeRef?
                 let readResult = AXUIElementCopyAttributeValue(source, kAXWindowsAttribute as CFString, &raw)
+                if readResult != .success && readResult != .attributeUnsupported && readResult != .noValue &&
+                    readResult != .notImplemented { reliable = false }
                 let reportedWindows = raw as? [AXUIElement] ?? []
                 var reportedKeys = Set(reportedWindows.map { AXRead.key(pid: app.processIdentifier, element: $0) })
                 var windows = reportedWindows
@@ -329,6 +360,8 @@ final class WindowCatalog {
                         title: name, minimized: false, size: .zero))
                 }
             }
+            for item in items { observeDestruction(of: item) }
+            observedWindows = observedWindows.filter { seen.contains($0.key) }
             items.append(contentsOf: additionalItems)
             let livePIDs = Set(apps.map(\.processIdentifier) + additionalItems.map(\.pid))
             cached = cached.filter { livePIDs.contains($0.value.pid) }
@@ -338,9 +371,7 @@ final class WindowCatalog {
             }
             if let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("dongx.windowswitch") {
                 do {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    let data = try JSONSerialization.data(withJSONObject: ["scannedAt": ISO8601DateFormatter().string(from: Date()), "applications": diagnostics], options: [.prettyPrinted, .sortedKeys])
-                    try data.write(to: directory.appendingPathComponent("last-scan.json"), options: .atomic)
+                    try scanDiagnostics.write(diagnostics, to: directory, now: ProcessInfo.processInfo.systemUptime)
                 } catch { /* Diagnostics must never prevent window switching. */ }
             }
             let liveKeys = Set(items.map(\.key))
@@ -361,7 +392,7 @@ final class WindowCatalog {
                 if leftOrder != rightOrder { return leftOrder < rightOrder }
                 return left.key < right.key
             }
-            DispatchQueue.main.async { completion(items, snapshot) }
+            DispatchQueue.main.async { completion(items, snapshot, reliable) }
         }
     }
 
