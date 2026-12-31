@@ -81,4 +81,15 @@ final class PanelEffectsTests: XCTestCase {
         throw XCTSkip("Native glass requires the macOS 26 SDK")
         #endif
     }
+
+    @MainActor
+    func testIconSelectedBeforeLayoutStaysCenteredAndResetsForReuse() async {
+        _ = NSApplication.shared
+        let icon = PanelIcon(frame: .zero)
+        icon.magnify(true, animated: false)
+        icon.setFrameSize(NSSize(width: PanelIcon.side, height: PanelIcon.side))
+        XCTAssertEqual(icon.image.frame, icon.bounds.insetBy(dx: 1, dy: 1))
+        icon.magnify(false, animated: false)
+        XCTAssertEqual(icon.image.frame, icon.bounds.insetBy(dx: 6, dy: 6))
+    }
 }

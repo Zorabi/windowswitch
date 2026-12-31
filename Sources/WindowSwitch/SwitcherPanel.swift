@@ -13,6 +13,51 @@ private final class SwitchPanel: NSPanel {
 private final class WindowTable: NSTableView {
     var onMouseSelection: (() -> Void)?
     private(set) var glassSelection: GlassSelection?
+    private weak var pointerRow: WindowRow?
+    private weak var enlargedIcon: PanelIcon?
+    private var keyboardPointerLocation: NSPoint?
+    var magnifies = false
+
+    func hover(_ row: WindowRow, event: NSEvent) {
+        guard row !== pointerRow else { return }
+        // The list can scroll under a stationary pointer during a keyboard switch.
+        if event.type == .mouseEntered, let location = keyboardPointerLocation,
+           location == event.locationInWindow { return }
+        keyboardPointerLocation = nil
+        pointerRow?.hovered = false
+        pointerRow = row
+        row.hovered = true
+        updateIcon(animated: true)
+    }
+
+    func leave(_ row: WindowRow, animated: Bool = true) {
+        guard pointerRow === row else { return }
+        pointerRow = nil
+        row.hovered = false
+        updateIcon(animated: animated)
+    }
+
+    func followSelection(animated: Bool) {
+        keyboardPointerLocation = window?.mouseLocationOutsideOfEventStream
+        pointerRow?.hovered = false
+        pointerRow = nil
+        updateIcon(animated: animated)
+    }
+
+    func updateIcon(animated: Bool) {
+        var target: PanelIcon?
+        if magnifies {
+            target = pointerRow?.icon
+            if target == nil, selectedRow >= 0, selectedRow < numberOfRows {
+                target = (view(atColumn: 0, row: selectedRow, makeIfNecessary: false) as? WindowCell)?.icon
+            }
+        }
+        if enlargedIcon !== target {
+            enlargedIcon?.magnify(false, animated: animated)
+            enlargedIcon = target
+        }
+        target?.magnify(true, animated: animated)
+    }
 
     func useGlass(_ enabled: Bool) {
         let previous = glassSelection
@@ -45,31 +90,23 @@ private final class WindowTable: NSTableView {
 private final class WindowRow: NSTableRowView {
     weak var table: WindowTable?
     private var tracking: NSTrackingArea?
-    private var hovered = false
+    var hovered = false { didSet { needsDisplay = true } }
+    var icon: PanelIcon? { (view(atColumn: 0) as? WindowCell)?.icon }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved], owner: self)
         addTrackingArea(area)
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { setHovered(true) }
-    override func mouseExited(with event: NSEvent) { setHovered(false) }
+    override func mouseEntered(with event: NSEvent) { table?.hover(self, event: event) }
+    override func mouseMoved(with event: NSEvent) { table?.hover(self, event: event) }
+    override func mouseExited(with event: NSEvent) { table?.leave(self) }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        setHovered(false, animated: false)
-    }
-
-    func setHovered(_ value: Bool, animated: Bool = true) {
-        guard hovered != value else { return }
-        hovered = value
-        if let cell = view(atColumn: 0) as? WindowCell {
-            cell.icon.magnify(value && cell.magnifies && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-                              animated: animated)
-        }
-        needsDisplay = true
+        if window == nil { table?.leave(self, animated: false) }
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
@@ -122,7 +159,6 @@ private final class GroupCell: NSTableCellView {
 
 private final class WindowCell: NSTableCellView {
     let icon = PanelIcon()
-    var magnifies = false
     let title = ProductStyle.label("", size: 14, weight: .medium)
     let detail = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
     let badge = ProductStyle.label("", size: 10, weight: .medium, color: .secondaryLabelColor)
@@ -140,7 +176,7 @@ private final class WindowCell: NSTableCellView {
         NSLayoutConstraint.activate([
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 46), icon.heightAnchor.constraint(equalToConstant: 46),
+            icon.widthAnchor.constraint(equalToConstant: PanelIcon.side), icon.heightAnchor.constraint(equalToConstant: PanelIcon.side),
             title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
             title.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             title.trailingAnchor.constraint(lessThanOrEqualTo: badge.leadingAnchor, constant: -12),
@@ -186,7 +222,6 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var tabIndex = WindowSearch()
     private let indexing = DispatchQueue(label: "dongx.windowswitch.search", qos: .userInitiated)
     private var pendingIndex: UUID?
-    private var appearance = PanelAppearance()
     private var pinned = false
     private var showTabs = false
     private var tabsLoading = false
@@ -231,7 +266,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.isReleasedWhenClosed = false
         panel.contentView = background
         let material = background.surface
-        background.apply(appearance, to: panel)
+        background.apply(PanelAppearance(), to: panel)
         let brand = ProductStyle.symbol("rectangle.on.rectangle", size: 16)
         brand.widthAnchor.constraint(equalToConstant: 20).isActive = true
         brand.heightAnchor.constraint(equalToConstant: 20).isActive = true
@@ -376,12 +411,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if !wasVisible {
             let front = NSWorkspace.shared.frontmostApplication
             previousApplication = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
-            let current = PanelAppearance()
-            if appearance.magnify != current.magnify {
-                list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
-                table.reloadData()
-            }
-            appearance = current
+            let appearance = PanelAppearance()
+            table.magnifies = appearance.magnify && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             background.apply(appearance, to: panel)
             table.useGlass(background.usesGlass)
             pinned = searching
@@ -660,7 +691,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func beginFocusHandoff(onRelease: ((String) -> Void)? = nil) -> () -> Void {
         guard panel.isVisible else { return {} }
         closing = true
-        resetHover()
+        table.followSelection(animated: false)
         spinner.stopAnimation(nil)
         stopMonitoringOutsideClicks()
         panel.ignoresMouseEvents = true
@@ -677,16 +708,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return { release("target_fronted") }
     }
 
-    private func resetHover() {
-        table.enumerateAvailableRowViews { view, _ in
-            (view as? WindowRow)?.setHovered(false, animated: false)
-        }
-    }
-
     func hide(restoreFocus: Bool = false) {
         presentationID = UUID()
         closing = true
-        resetHover()
+        table.followSelection(animated: false)
         if showTabs {
             leaveTabs()
             list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
@@ -709,12 +734,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     func step(reverse: Bool) {
         guard let row = list.next(from: table.selectedRow, reverse: reverse) else { return }
+        if table.selectedRow == row { table.followSelection(animated: true) }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         table.scrollRowToVisible(row)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        table.glassSelection?.update(in: table, animated: panel.isVisible && !closing)
+        let animated = panel.isVisible && !closing
+        table.followSelection(animated: animated)
+        table.glassSelection?.update(in: table, animated: animated)
     }
 
     func commit() {
@@ -793,7 +821,12 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
             table.scrollRowToVisible(row)
         } else { table.deselectAll(nil) }
+        table.followSelection(animated: false)
         table.glassSelection?.update(in: table, animated: false)
+    }
+
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        if row == table.selectedRow { table.updateIcon(animated: false) }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { list.rows.count }
@@ -828,7 +861,6 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             let identifier = NSUserInterfaceItemIdentifier("WindowCell")
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)
             cell.identifier = identifier
-            cell.magnifies = appearance.magnify
             cell.icon.magnify(false, animated: false)
             cell.icon.image.image = item.application.icon
             highlight(cell.title, text: item.title, ranges: item.match.title)

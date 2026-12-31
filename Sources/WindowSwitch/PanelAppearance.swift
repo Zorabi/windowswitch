@@ -156,19 +156,23 @@ final class GlassSelection {
 }
 
 final class PanelIcon: NSView {
+    // AppKit can select a recycled cell before it lays out the icon's container.
+    static let side: CGFloat = 46
+    private static let square = NSRect(x: 0, y: 0, width: side, height: side)
     let image = NSImageView()
     private var magnified = false
     override init(frame: NSRect) {
         super.init(frame: frame)
         image.imageScaling = .scaleProportionallyUpOrDown
-        image.frame = NSRect(x: 6, y: 6, width: 34, height: 34)
+        image.frame = Self.square.insetBy(dx: 6, dy: 6)
         addSubview(image)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func magnify(_ enabled: Bool, animated: Bool = true) {
         guard enabled != magnified else { return }
         magnified = enabled
-        let target = bounds.insetBy(dx: enabled ? 1 : 6, dy: enabled ? 1 : 6)
+        let inset: CGFloat = enabled ? 1 : 6
+        let target = Self.square.insetBy(dx: inset, dy: inset)
         if !animated { image.frame = target; return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12

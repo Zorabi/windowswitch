@@ -324,7 +324,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             self?.transparencyLabel.textColor = enabled ? .secondaryLabelColor : .disabledControlTextColor
         }
         transparencyLabel.textColor = options.glass ? .secondaryLabelColor : .disabledControlTextColor
-        let hover = PreferenceSwitch("悬停放大图标", enabled: options.magnify) { enabled in
+        let magnification = PreferenceSwitch("放大图标", enabled: options.magnify) { enabled in
             UserDefaults.standard.set(enabled, forKey: PanelAppearance.magnifyKey)
         }
         let glassDescription: String
@@ -345,7 +345,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             card([row("外观", "", control: appearance), divider(),
                   row("液态玻璃", glassDescription, control: glass),
                   row("背景透明度", "", control: transparency),
-                  row("悬停放大图标", "只放大鼠标经过的图标，不改变键盘选择。", control: hover)], spacing: 11),
+                  row("放大图标", "键盘选中或鼠标悬停时放大，列表位置不变。", control: magnification)], spacing: 11),
             bottom
         ], spacing: 14))
     }
