@@ -45,23 +45,43 @@ final class PanelEffectsTests: XCTestCase {
         }
     }
 
+    @MainActor
     private final class Rows: NSObject, NSTableViewDataSource {
-        func numberOfRows(in tableView: NSTableView) -> Int { 3 }
+        let panel: NSPanel
+        let table: NSTableView
+        var count = 3
+
+        init(height: CGFloat = 198) {
+            _ = NSApplication.shared
+            let frame = NSRect(x: 0, y: 0, width: 676, height: height)
+            panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            table = NSTableView(frame: frame)
+            super.init()
+            let column = NSTableColumn(identifier: .init("window"))
+            column.width = frame.width
+            table.addTableColumn(column)
+            table.headerView = nil
+            table.rowHeight = 64
+            table.intercellSpacing = NSSize(width: 0, height: 2)
+            table.dataSource = self
+            let scroll = NSScrollView(frame: frame)
+            scroll.documentView = table
+            panel.contentView = scroll
+            table.reloadData()
+            scroll.layoutSubtreeIfNeeded()
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int { count }
     }
 
     @MainActor
     func testSingleGlassSelectionFollowsRowAndClearsWithResults() async throws {
         #if compiler(>=6.2)
         guard #available(macOS 26.0, *) else { throw XCTSkip("Native glass requires macOS 26") }
-        _ = NSApplication.shared
-        let table = NSTableView(frame: NSRect(x: 0, y: 0, width: 676, height: 198))
-        table.addTableColumn(NSTableColumn(identifier: .init("window")))
-        table.rowHeight = 64
-        table.intercellSpacing = NSSize(width: 0, height: 2)
         let rows = Rows()
         defer { withExtendedLifetime(rows) {} }
-        table.dataSource = rows
-        table.reloadData()
+        let table = rows.table
         let selection = try XCTUnwrap(GlassSelection())
         var previous: NSGlassEffectView?
         for row in [0, 1, 2, 0] {
@@ -77,6 +97,74 @@ final class PanelEffectsTests: XCTestCase {
         table.deselectAll(nil)
         selection.update(in: table, animated: false)
         XCTAssertNil(previous?.superview)
+        #else
+        throw XCTSkip("Native glass requires the macOS 26 SDK")
+        #endif
+    }
+
+    @MainActor
+    func testListChangeKeepsOneGlassViewThroughLoadingAndReturningToTheSameRow() async throws {
+        #if compiler(>=6.2)
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Native glass requires macOS 26") }
+        let rows = Rows()
+        defer { withExtendedLifetime(rows) {} }
+        let table = rows.table
+        let selection = try XCTUnwrap(GlassSelection())
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        selection.update(in: table, animated: false)
+        let lens = try XCTUnwrap(table.subviews.first { $0 is NSGlassEffectView })
+        _ = try XCTUnwrap(lens.layer)
+        let origin = try XCTUnwrap(selection.visibleFrame(in: table))
+
+        rows.count = 0
+        table.reloadData()
+        table.deselectAll(nil)
+        selection.transition(in: table, from: origin, loading: true)
+        XCTAssertEqual(table.selectedRow, -1)
+        XCTAssertTrue(lens.superview === table)
+        XCTAssertEqual(lens.frame.midY, table.visibleRect.midY)
+        XCTAssertLessThan(lens.frame.width, origin.width)
+        XCTAssertNotNil(lens.layer?.animation(forKey: "listChange"))
+
+        rows.count = 3
+        table.reloadData()
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        selection.transition(in: table, from: selection.visibleFrame(in: table), loading: false)
+        XCTAssertEqual(lens.frame, table.rect(ofRow: 0).insetBy(dx: 4, dy: 2))
+        lens.layer?.removeAnimation(forKey: "listChange")
+        selection.transition(in: table, from: origin, loading: false)
+        XCTAssertNotNil(lens.layer?.animation(forKey: "listChange"))
+        XCTAssertEqual(table.subviews.filter { $0 is NSGlassEffectView }.count, 1)
+
+        table.selectRowIndexes([1], byExtendingSelection: false)
+        selection.update(in: table, animated: false)
+        XCTAssertNil(lens.layer?.animation(forKey: "listChange"))
+        XCTAssertEqual(lens.frame, table.rect(ofRow: 1).insetBy(dx: 4, dy: 2))
+        table.deselectAll(nil)
+        selection.transition(in: table, from: origin, loading: false)
+        XCTAssertNil(lens.superview)
+        #else
+        throw XCTSkip("Native glass requires the macOS 26 SDK")
+        #endif
+    }
+
+    @MainActor
+    func testListChangeUsesViewportCoordinatesAfterScrolling() async throws {
+        #if compiler(>=6.2)
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Native glass requires macOS 26") }
+        let rows = Rows(height: 100)
+        defer { withExtendedLifetime(rows) {} }
+        let table = rows.table
+        let selection = try XCTUnwrap(GlassSelection())
+        table.selectRowIndexes([2], byExtendingSelection: false)
+        table.scrollRowToVisible(2)
+        selection.update(in: table, animated: false)
+        let offset = table.visibleRect.minY
+        XCTAssertGreaterThan(offset, 0)
+        let rect = try XCTUnwrap(selection.visibleFrame(in: table))
+        XCTAssertEqual(rect.midY, table.rect(ofRow: 2).midY - offset)
+        table.scrollRowToVisible(0)
+        XCTAssertNil(selection.visibleFrame(in: table))
         #else
         throw XCTSkip("Native glass requires the macOS 26 SDK")
         #endif

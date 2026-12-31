@@ -103,6 +103,7 @@ final class GlassSelection {
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.style = .clear
+            glass.wantsLayer = true
             glass.cornerRadius = 18
             glass.tintColor = ProductStyle.accent.withAlphaComponent(0.27)
             glass.autoresizingMask = [.width]
@@ -123,9 +124,71 @@ final class GlassSelection {
         #endif
     }
 
-    func detach() { lens.removeFromSuperview() }
+    func detach() {
+        lens.layer?.removeAnimation(forKey: "listChange")
+        lens.layer?.removeAnimation(forKey: "stretch")
+        lens.removeFromSuperview()
+    }
+
+    // A replacement list may start at a different scroll offset. Keep the glass in
+    // viewport coordinates, including its current shape if the user reverses mid-flight.
+    func visibleFrame(in table: NSTableView) -> NSRect? {
+        guard lens.superview === table else { return nil }
+        let frame = lens.layer?.presentation()?.frame ?? lens.frame
+        let viewport = table.visibleRect
+        guard viewport.intersects(frame) else { return nil }
+        return frame.offsetBy(dx: -viewport.minX, dy: -viewport.minY)
+    }
+
+    func transition(in table: NSTableView, from previous: NSRect?, loading: Bool) {
+        let viewport = table.visibleRect
+        guard viewport.width > 8, viewport.height > 8 else {
+            update(in: table, animated: false)
+            return
+        }
+        let target: NSRect
+        if loading {
+            // The empty table still fills its clip view. Wrap the spinner and message
+            // without keeping a stale, selectable result in the data source.
+            let width = min(272, viewport.width - 8)
+            let height = min(94, viewport.height - 8)
+            target = NSRect(x: viewport.midX - width / 2, y: viewport.midY - height / 2, width: width, height: height)
+        } else if table.selectedRow >= 0, table.selectedRow < table.numberOfRows {
+            target = table.rect(ofRow: table.selectedRow).insetBy(dx: 4, dy: 2)
+        } else {
+            detach()
+            return
+        }
+        if lens.superview !== table { table.addSubview(lens, positioned: .below, relativeTo: nil) }
+        lens.layer?.removeAnimation(forKey: "stretch")
+        lens.frame = target
+        guard let layer = lens.layer else { return }
+        let start = previous?.offsetBy(dx: viewport.minX, dy: viewport.minY)
+            ?? target.insetBy(dx: target.width * 0.22, dy: target.height * 0.16)
+
+        // Only deform the material. The table and its hit targets are already in
+        // their final positions, even when both lists select their first row.
+        func shape(_ rect: NSRect) -> NSValue {
+            let x = rect.minX - target.minX + layer.anchorPoint.x * (rect.width - target.width)
+            let y = rect.minY - target.minY + layer.anchorPoint.y * (rect.height - target.height)
+            let offset = CATransform3DMakeTranslation(x, y, 0)
+            return NSValue(caTransform3D: CATransform3DScale(offset, rect.width / target.width, rect.height / target.height, 1))
+        }
+        let width = (start.width + target.width) * 0.4
+        let height = (start.height + target.height) * 0.58
+        let middle = NSRect(x: target.midX - width / 2, y: (start.midY + target.midY - height) / 2,
+                            width: width, height: height)
+        let settle = target.insetBy(dx: 0, dy: target.height * 0.035)
+        let motion = CAKeyframeAnimation(keyPath: "transform")
+        motion.values = [start, middle, settle, target].map(shape)
+        motion.keyTimes = [0, 0.32, 0.75, 1]
+        motion.duration = 0.24
+        motion.calculationMode = .cubic
+        layer.add(motion, forKey: "listChange")
+    }
 
     func update(in table: NSTableView, animated: Bool) {
+        lens.layer?.removeAnimation(forKey: "listChange")
         let row = table.selectedRow
         guard row >= 0, row < table.numberOfRows else { detach(); return }
         let frame = table.rect(ofRow: row).insetBy(dx: 4, dy: 2)

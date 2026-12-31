@@ -224,7 +224,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var pendingIndex: UUID?
     private var pinned = false
     private var showTabs = false
-    private var tabsLoading = false
+    private var tabLoadID: UUID?
+    private var tabsLoading: Bool { tabLoadID != nil }
+    private var updatingResults = false
+    private var animatedHeight: CGFloat?
     private var tabMessage: String?
     private var savedWindowKey: String?
     private var savedWindowGroups = Set<String>()
@@ -638,7 +641,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if showTabs {
             leaveTabs()
             updateControls()
-            applyFilter(index: 0, preserving: savedWindowKey)
+            applyFilter(index: 0, preserving: savedWindowKey, switchingLists: true)
             footer.stringValue = "直接键入搜索    Tab / ↑ ↓ 选择    ↩ 切换    Esc 取消"
         } else {
             savedWindowKey = selectedRow?.key
@@ -655,10 +658,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard showTabs else { return }
         collapsed = savedWindowGroups
         savedWindowGroups.removeAll()
+        tabLoadID = nil
         browser.cancel()
         tabs.removeAll()
         tabIndex = WindowSearch()
-        tabsLoading = false
         tabMessage = nil
         showTabs = false
     }
@@ -666,14 +669,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private func loadTabs() {
         guard showTabs else { return }
         let previous = selectedRow
-        tabsLoading = true
+        let request = UUID()
+        tabLoadID = request
         tabs.removeAll()
         tabMessage = nil
-        applyFilter(index: 0)
+        applyFilter(index: 0, switchingLists: true)
         footer.stringValue = "⌘T 返回窗口    ⌘R 刷新    ↩ 切换    Esc 取消"
         browser.load { [weak self] results, index, issue in
-            guard let self, self.showTabs, !self.closing else { return }
-            self.tabsLoading = false
+            guard let self, self.tabLoadID == request, self.showTabs, !self.closing else { return }
+            self.tabLoadID = nil
             self.tabMessage = issue
             self.tabs = results.map(SwitcherEntry.init)
             self.tabIndex = index
@@ -682,7 +686,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             if case .entry(let entry) = previous, case .tab(let tab) = entry.target {
                 key = tab.replacement(in: results)?.key
             }
-            self.applyFilter(index: 0, preserving: key)
+            self.applyFilter(index: 0, preserving: key, switchingLists: true)
         }
     }
 
@@ -740,6 +744,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !updatingResults else { return }
         let animated = panel.isVisible && !closing
         table.followSelection(animated: animated)
         table.glassSelection?.update(in: table, animated: animated)
@@ -786,7 +791,35 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
     func windowDidResignKey(_ notification: Notification) { if !closing { onCancel?() } }
 
-    private func applyFilter(index: Int, preserving key: String? = nil) {
+    private func resizePanel(to height: CGFloat, animated: Bool) {
+        let frame = panel.frame
+        guard frame.height != height || animatedHeight != nil else { return }
+        let target = NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
+        if !animated, animatedHeight == nil {
+            panel.setFrame(target, display: panel.isVisible)
+            return
+        }
+        // Retarget the animator even for immediate edits. A direct setFrame would
+        // otherwise be overwritten on the next tick of an interrupted transition.
+        if animated, animatedHeight == height { return }
+        animatedHeight = animated ? height : nil
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = animated ? 0.22 : 0
+            panel.animator().setFrame(target, display: panel.isVisible)
+        } completionHandler: { [weak self] in
+            if self?.animatedHeight == height { self?.animatedHeight = nil }
+        }
+    }
+
+    private func applyFilter(index: Int, preserving key: String? = nil, switchingLists: Bool = false) {
+        clearSearch.isHidden = search.stringValue.isEmpty
+        // A query typed during the request will be applied to its eventual results.
+        if tabsLoading && !switchingLists { return }
+        let glass = switchingLists && panel.isVisible && !closing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? table.glassSelection : nil
+        let start = glass?.visibleFrame(in: table)
+        updatingResults = true
+        defer { updatingResults = false }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let order = query.isEmpty ? (showTabs ? "已打开的标签页" : "按最近使用排序") : "按匹配程度排序"
         let caption = pinned && grouped ? "按应用分组    ⌘[ 收起    ⌘] 展开" : order
@@ -798,13 +831,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             let changed = IndexSet(list.rows.indices.filter { !list.rows[$0].sameAppearance(as: previous.rows[$0]) })
             if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)) }
         } else { table.reloadData() }
-        clearSearch.isHidden = search.stringValue.isEmpty
         let contentHeight = list.rows.reduce(CGFloat(206)) { $0 + $1.height + 2 }
         let height: CGFloat = loading ? 548 : max(300, min(548, contentHeight))
-        let frame = panel.frame
-        if frame.height != height {
-            panel.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: panel.isVisible)
-        }
+        resizePanel(to: tabsLoading ? panel.frame.height : height, animated: glass != nil && !tabsLoading)
         count.stringValue = loading || tabsLoading ? "读取中" : "共 \(list.count) 项"
         emptyStack.isHidden = !list.rows.isEmpty
         if loading || tabsLoading {
@@ -822,7 +851,21 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             table.scrollRowToVisible(row)
         } else { table.deselectAll(nil) }
         table.followSelection(animated: false)
-        table.glassSelection?.update(in: table, animated: false)
+        if let glass {
+            background.layoutSubtreeIfNeeded()
+            glass.transition(in: table, from: start, loading: tabsLoading)
+            let reveal = CABasicAnimation(keyPath: "opacity")
+            reveal.fromValue = 0
+            reveal.toValue = 1
+            reveal.duration = 0.14
+            if list.rows.isEmpty {
+                emptyStack.layer?.add(reveal, forKey: "reveal")
+            } else {
+                table.enumerateAvailableRowViews { view, _ in view.layer?.add(reveal, forKey: "reveal") }
+            }
+        } else {
+            table.glassSelection?.update(in: table, animated: false)
+        }
     }
 
     func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
