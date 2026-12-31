@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 dongx.
+import AppKit
+import XCTest
+@testable import WindowSwitch
+
+final class SearchAndGroupingTests: XCTestCase {
+    private func window(_ name: String, _ title: String, id: UInt32, pid: Int32 = 12) -> WindowItem {
+        WindowItem(key: "w\(id)", pid: pid, windowID: id, application: .current,
+                   element: AXUIElementCreateApplication(pid), appName: name, title: title, minimized: false,
+                   size: CGSize(width: 980, height: 570))
+    }
+
+    func testWordsCanMatchInDifferentFieldsAndInEitherOrder() throws {
+        let index = WindowSearch()
+        let title = "🌍 研发看板 · 数据报表"
+        let a = try XCTUnwrap(index.match(.init(" 报表   saFaRi "), title: title, detail: "Safari"))
+        XCTAssertEqual((title as NSString).substring(with: try XCTUnwrap(a.title.first)), "报表")
+        XCTAssertEqual(a.detail, [NSRange(location: 0, length: 6)])
+        XCTAssertEqual(index.match(.init("Safari\t报表"), title: title, detail: "Safari"), a)
+        XCTAssertNil(index.match(.init("Chrome 报表"), title: title, detail: "Safari"))
+        XCTAssertNotNil(index.match(.init("cafe"), title: "Café", detail: "编辑器"))
+        XCTAssertNotNil(index.match(.init(" \t "), title: title, detail: "Safari"))
+    }
+
+    func testPinyinSyllablesAndInitialsUseSourceRanges() throws {
+        var index = WindowSearch()
+        let title = "📁 微信小程序 · 更新"
+        index.prepare([title, "重庆银行", "微信"])
+        for query in ["xiaochengxu", "XCX"] {
+            let result = try XCTUnwrap(index.match(.init(query), title: title, detail: "微信"))
+            XCTAssertEqual((title as NSString).substring(with: try XCTUnwrap(result.title.first)), "小程序")
+        }
+        XCTAssertNotNil(index.match(.init("wx xcx"), title: title, detail: "微信"))
+        XCTAssertNotNil(index.match(.init("chongqing"), title: "重庆银行", detail: ""))
+        index.prepare(["微信"])
+        XCTAssertNil(index.match(.init("xcx"), title: title, detail: "微信"))
+    }
+
+    func testRankingUsesExactThenPrefixThenSubstringThenPinyinAndPreservesTies() {
+        let items = ["日志 wx", "wx 文件", "wx", "备份 wx", "微信"].enumerated().map {
+            window("资料", $0.element, id: UInt32($0.offset))
+        }
+        var index = WindowSearch()
+        index.prepare(["微信"])
+        let entries = SwitcherEntry.windows(items)
+        let result = SwitcherList(entries: entries, query: "wx", index: index, grouped: false, collapsed: [])
+        XCTAssertEqual(result.rows.map(\.key), ["w2", "w1", "w0", "w3", "w4"])
+        let quick = SwitcherList(entries: entries, query: "", index: index, grouped: false, collapsed: ["pid:12"])
+        XCTAssertEqual(quick.rows.map(\.key), items.map(\.key))
+    }
+
+    func testExactMultiwordTitleOutranksPartialTitle() {
+        let entries = SwitcherEntry.windows([window("编辑器", "Work plan 2", id: 1), window("编辑器", "Work Plan", id: 2)])
+        let list = SwitcherList(entries: entries, query: " work  plan ", index: .init(), grouped: false, collapsed: [])
+        XCTAssertEqual(list.rows.map(\.key), ["w2", "w1"])
+    }
+}

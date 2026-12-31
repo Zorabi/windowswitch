@@ -14,8 +14,9 @@ private final class WindowTable: NSTableView {
     var onMouseSelection: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
+        let hit = row(at: convert(event.locationInWindow, from: nil))
         super.mouseDown(with: event)
-        if selectedRow >= 0 { onMouseSelection?() }
+        if hit >= 0, hit == selectedRow { onMouseSelection?() }
     }
 }
 
@@ -68,6 +69,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     var onWillActivate: (() -> Void)?
     var onDidHide: (() -> Void)?
     let panel: NSPanel
+    private let heading = NSTextField(labelWithString: "切换窗口")
+    private let searchSurface = SurfaceView()
     private let search = SearchField()
     private let clearSearch = ProductButton("", kind: .quiet)
     private let table = WindowTable()
@@ -78,7 +81,16 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let spinner = NSProgressIndicator()
     private var emptyStack: NSStackView!
     private var all: [WindowItem] = []
-    private var filtered: [WindowItem] = []
+    private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private var list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
+    private var windows: [SwitcherEntry] = []
+    private var windowIndex = WindowSearch()
+    private let indexing = DispatchQueue(label: "dongx.windowswitch.search", qos: .userInitiated)
+    private var pendingIndex: UUID?
+    private var pinned = false
+    private var selectedRow: SwitcherRow? {
+        list.rows.indices.contains(table.selectedRow) ? list.rows[table.selectedRow] : nil
+    }
     private var localMonitor: Any?
     private var outsideClickMonitor: Any?
     private var loading = false
@@ -86,7 +98,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var presentationID = UUID()
     private var previousApplication: NSRunningApplication?
     var selected: WindowItem? {
-        filtered.indices.contains(table.selectedRow) ? filtered[table.selectedRow] : nil
+        if case .entry(let entry) = selectedRow { return entry.target }
+        return nil
     }
 
     override init() {
@@ -117,7 +130,6 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let brand = ProductStyle.symbol("rectangle.on.rectangle", size: 16)
         brand.widthAnchor.constraint(equalToConstant: 20).isActive = true
         brand.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        let heading = NSTextField(labelWithString: "切换窗口")
         heading.font = .systemFont(ofSize: 14, weight: .semibold)
         let header = ProductStyle.stack([brand, heading], vertical: false, spacing: 8)
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -132,7 +144,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         search.onMouseFocus = { [weak self] in
             guard let self else { return }
             if !self.panel.isKeyWindow || !NSApp.isActive { self.focusSearch() }
-            else { self.onSearch?(); self.setSearchFooter() }
+            else { self.pinSearch() }
         }
         search.isBezeled = false
         search.drawsBackground = false
@@ -145,9 +157,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         search.lineBreakMode = .byTruncatingTail
         (search.cell as? NSTextFieldCell)?.isScrollable = true
         search.delegate = self
-        let searchSurface = SurfaceView()
         searchSurface.radius = 10
-        searchSurface.fill = .textBackgroundColor
+        searchSurface.fill = NSColor.labelColor.withAlphaComponent(0.055)
         let magnifier = ProductStyle.symbol("magnifyingglass", size: 17, color: .secondaryLabelColor)
         clearSearch.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
         clearSearch.contentTintColor = .secondaryLabelColor
@@ -155,8 +166,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         clearSearch.onPress = { [weak self] in
             guard let self else { return }
             self.search.stringValue = ""
-            self.applyFilter(index: 0)
             self.focusSearch()
+            self.queryChanged()
         }
         for view in [magnifier, search, clearSearch] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -176,7 +187,6 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             clearSearch.widthAnchor.constraint(equalToConstant: 26),
             clearSearch.heightAnchor.constraint(equalToConstant: 26)
         ])
-        let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -215,7 +225,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             count.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -26),
             header.heightAnchor.constraint(equalToConstant: 28),
             header.trailingAnchor.constraint(lessThanOrEqualTo: count.leadingAnchor, constant: -24),
-            count.widthAnchor.constraint(equalToConstant: 60),
+            count.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
             count.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             searchSurface.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 24),
             searchSurface.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -24),
@@ -248,17 +258,14 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if !wasVisible {
             let front = NSWorkspace.shared.frontmostApplication
             previousApplication = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
-        }
+            pinned = searching
+            search.stringValue = ""
+        } else if searching { pinned = true }
         all = items
-        if !panel.isVisible || loading { search.stringValue = "" }
+        windows = SwitcherEntry.windows(items)
         applyFilter(index: index)
-        if loading {
-            count.stringValue = "读取中"
-            empty.stringValue = "正在整理窗口"
-            emptyDetail.stringValue = "马上就好…"
-            spinner.startAnimation(nil)
-        } else { spinner.stopAnimation(nil) }
-        footer.stringValue = searching
+        if pinned { prepareWindowIndex() }
+        footer.stringValue = pinned
             ? "直接键入搜索    Tab / ↑ ↓ 选择    ↩ 切换    Esc 取消"
             : (commitOnRelease
                 ? "\(shortcut) 选择 · 松开切换    F / 空格 固定搜索    Esc 取消"
@@ -276,7 +283,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             panel.initialFirstResponder = table
             // AppKit can retain the previous editor across orderOut. End it
             // so the first click reaches the search field and pins the panel.
-            if search.currentEditor() != nil { panel.makeFirstResponder(table) }
+            if search.currentEditor() != nil { panel.makeFirstResponder(table); updateCaret() }
             panel.orderFrontRegardless()
             if outsideClickMonitor == nil {
                 outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -319,7 +326,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     func updateItems(_ items: [WindowItem]) {
         guard panel.isVisible, !closing else { return }
-        var selectedKey = selected?.key
+        var selectedKey = selectedRow?.key
         let refreshed = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         var usedKeys = Set<String>()
         // Refresh metadata and remove closed entries without changing this
@@ -334,12 +341,27 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             return replacement
         }
         all = existing + items.filter { !usedKeys.contains($0.key) }
-        applyFilter(index: max(0, table.selectedRow), preserving: selectedKey)
+        let updated = SwitcherEntry.windows(all)
+        let same = windows.elementsEqual(updated) { a, b in
+            a.key == b.key && a.title == b.title && a.detail == b.detail && a.badge == b.badge
+        }
+        windows = updated
+        if !same { applyFilter(index: max(0, table.selectedRow), preserving: selectedKey) }
+        else {
+            // A fresh AX reference can replace a visually identical row.
+            let byKey = Dictionary(windows.map { ($0.key, $0.target) }, uniquingKeysWith: { first, _ in first })
+            for i in list.rows.indices {
+                if case .entry(var entry) = list.rows[i], let newTarget = byKey[entry.key] {
+                    entry.target = newTarget
+                    list.rows[i] = .entry(entry)
+                }
+            }
+        }
+        if !same && pinned { prepareWindowIndex() }
     }
 
     func focusSearch(selectAll: Bool = false) {
-        onSearch?()
-        setSearchFooter()
+        pinSearch()
         activateSearchPanel()
         if selectAll { search.currentEditor()?.selectAll(nil) }
     }
@@ -360,8 +382,14 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func updateCaret() {
-        (search.currentEditor() as? NSTextView)?.insertionPointColor = ProductStyle.accent
+        let editor = search.currentEditor() as? NSTextView
+        editor?.insertionPointColor = ProductStyle.accent
+        searchSurface.fill = editor == nil ? NSColor.labelColor.withAlphaComponent(0.055)
+                                          : ProductStyle.accent.withAlphaComponent(0.085)
+        searchSurface.needsDisplay = true
     }
+
+    func controlTextDidEndEditing(_ notification: Notification) { updateCaret() }
 
     func controlTextDidBeginEditing(_ notification: Notification) { updateCaret() }
 
@@ -371,8 +399,30 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         (search.currentEditor() as? NSTextView)?.keyDown(with: event)
     }
 
-    private func setSearchFooter() {
+    private func pinSearch() {
+        onSearch?()
+        guard !pinned else { return }
+        pinned = true
+        prepareWindowIndex()
         footer.stringValue = "直接键入搜索    Tab / ↑ ↓ 选择    ↩ 切换    Esc 取消"
+    }
+
+    private func prepareWindowIndex() {
+        let texts = Set(windows.flatMap { [$0.title, $0.searchableDetail] })
+        let task = UUID()
+        pendingIndex = task
+        let previous = windowIndex
+        indexing.async { [weak self] in
+            var index = previous
+            index.prepare(texts)
+            DispatchQueue.main.async { [weak self, index] in
+                guard let self, self.pendingIndex == task else { return }
+                self.windowIndex = index
+                if self.panel.isVisible, !self.closing, !self.search.stringValue.isEmpty {
+                    self.applyFilter(index: 0, preserving: self.selectedRow?.key)
+                }
+            }
+        }
     }
 
     /// Remove the panel immediately; defer presentation cleanup until the target fronts.
@@ -415,15 +465,19 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func step(reverse: Bool) {
-        guard !filtered.isEmpty else { return }
-        let row = (max(0, table.selectedRow) + (reverse ? -1 : 1) + filtered.count) % filtered.count
+        guard let row = list.next(from: table.selectedRow, reverse: reverse) else { return }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         table.scrollRowToVisible(row)
     }
 
     func commit() { if let selected, !loading, !closing { onSelect?(selected) } }
+
     func controlTextDidChange(_ obj: Notification) {
-        onSearch?()
+        pinSearch()
+        queryChanged()
+    }
+
+    private func queryChanged() {
         applyFilter(index: 0)
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -441,44 +495,68 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func applyFilter(index: Int, preserving key: String? = nil) {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        filtered = all.filter { query.isEmpty || "\($0.appName) \($0.title)".localizedStandardContains(query) }
-        table.reloadData()
+        let caption = query.isEmpty ? "按最近使用排序" : "按匹配程度排序"
+        if section.stringValue != caption { section.stringValue = caption }
+        let previous = list
+        list = SwitcherList(entries: windows, query: query, index: windowIndex,
+                            grouped: false, collapsed: [])
+        if previous.rows.elementsEqual(list.rows, by: { $0.key == $1.key }) {
+            let changed = IndexSet(list.rows.indices.filter { !list.rows[$0].sameAppearance(as: previous.rows[$0]) })
+            if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)) }
+        } else { table.reloadData() }
         clearSearch.isHidden = search.stringValue.isEmpty
-        let height: CGFloat = loading ? 548 : max(300, min(548, 206 + CGFloat(filtered.count) * 66))
+        let contentHeight = list.rows.reduce(CGFloat(206)) { $0 + $1.height + 2 }
+        let height: CGFloat = loading ? 548 : max(300, min(548, contentHeight))
         let frame = panel.frame
-        panel.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: panel.isVisible)
-        count.stringValue = "共 \(filtered.count) 项"
-        emptyStack.isHidden = !filtered.isEmpty
-        empty.stringValue = query.isEmpty ? "暂无可切换的窗口" : "没有匹配的窗口"
-        emptyDetail.stringValue = query.isEmpty ? "打开一个应用窗口，然后再试一次。" : "试试其他窗口名称或应用名称。"
-        if !filtered.isEmpty {
-            let row = key.flatMap { selectedKey in filtered.firstIndex { $0.key == selectedKey } } ?? min(max(index, 0), filtered.count - 1)
-            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            table.scrollRowToVisible(row)
+        if frame.height != height {
+            panel.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: panel.isVisible)
         }
+        count.stringValue = loading ? "读取中" : "共 \(list.count) 项"
+        emptyStack.isHidden = !list.rows.isEmpty
+        if loading {
+            spinner.startAnimation(nil)
+            empty.stringValue = "正在整理窗口"
+            emptyDetail.stringValue = "马上就好…"
+        } else {
+            spinner.stopAnimation(nil)
+            empty.stringValue = (query.isEmpty ? "暂无可切换的窗口" : "没有匹配的窗口")
+            emptyDetail.stringValue = query.isEmpty ? "打开一个应用窗口，然后再试一次。" : "试试应用名称、标题或拼音首字母。"
+        }
+        if let row = list.selection(preserving: key, fallback: index) {
+            if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+            table.scrollRowToVisible(row)
+        } else { table.deselectAll(nil) }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { list.rows.count }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        list.rows.indices.contains(row) ? list.rows[row].height : 64
+    }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { WindowRow() }
+
+    private func highlight(_ field: NSTextField, text: String, ranges: [NSRange]) {
+        if ranges.isEmpty { field.stringValue = text; return }
+        let value = NSMutableAttributedString(string: text, attributes: [
+            .font: field.font ?? NSFont.systemFont(ofSize: 14), .foregroundColor: field.textColor ?? .labelColor
+        ])
+        for range in ranges { value.addAttribute(.foregroundColor, value: ProductStyle.accent, range: range) }
+        field.attributedStringValue = value
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard filtered.indices.contains(row) else { return nil }
-        let item = filtered[row]
-        let identifier = NSUserInterfaceItemIdentifier("WindowCell")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)
-        cell.identifier = identifier
-        cell.icon.image = item.application.icon
-        cell.title.stringValue = item.title
-        if item.isLocalSettings {
-            cell.detail.stringValue = "窗序"
-            cell.badge.stringValue = item.isLocalSettingsReopen ? "重新打开" : (item.minimized ? "已最小化" : "")
-        } else if item.element == nil {
-            cell.detail.stringValue = item.policy.applicationEntryDetail
-            cell.badge.stringValue = "重新打开"
-        } else {
-            cell.detail.stringValue = item.appName
-            cell.badge.stringValue = item.minimized ? "已最小化" : ""
+        guard list.rows.indices.contains(row) else { return nil }
+        switch list.rows[row] {
+        case .header: return nil
+        case .entry(let item):
+            let identifier = NSUserInterfaceItemIdentifier("WindowCell")
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)
+            cell.identifier = identifier
+            cell.icon.image = item.application.icon
+            highlight(cell.title, text: item.title, ranges: item.match.title)
+            highlight(cell.detail, text: item.detail, ranges: item.match.detail)
+            cell.badge.stringValue = item.badge
+            cell.setAccessibilityLabel("\(item.title)，\(item.detail)，\(item.badge)")
+            return cell
         }
-        cell.setAccessibilityLabel("\(item.appName)，\(item.title)，\(cell.badge.stringValue)")
-        return cell
     }
 }
