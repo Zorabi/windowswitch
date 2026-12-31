@@ -21,6 +21,42 @@ private final class WindowTable: NSTableView {
 }
 
 private final class WindowRow: NSTableRowView {
+    private var tracking: NSTrackingArea?
+    private var hovered = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        setHovered(false, animated: false)
+    }
+
+    func setHovered(_ value: Bool, animated: Bool = true) {
+        guard hovered != value else { return }
+        hovered = value
+        if let cell = view(atColumn: 0) as? WindowCell {
+            cell.icon.magnify(value && cell.magnifies && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                              animated: animated)
+        }
+        needsDisplay = true
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        super.drawBackground(in: dirtyRect)
+        if hovered, !isSelected {
+            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 2), xRadius: 10, yRadius: 10).fill()
+        }
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         ProductStyle.accent.withAlphaComponent(0.14).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 2), xRadius: 10, yRadius: 10).fill()
@@ -61,13 +97,13 @@ private final class GroupCell: NSTableCellView {
 }
 
 private final class WindowCell: NSTableCellView {
-    let icon = NSImageView()
+    let icon = PanelIcon()
+    var magnifies = false
     let title = ProductStyle.label("", size: 14, weight: .medium)
     let detail = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
     let badge = ProductStyle.label("", size: 10, weight: .medium, color: .secondaryLabelColor)
     override init(frame: NSRect) {
         super.init(frame: frame)
-        icon.imageScaling = .scaleProportionallyUpOrDown
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
         detail.lineBreakMode = .byTruncatingTail
@@ -75,13 +111,13 @@ private final class WindowCell: NSTableCellView {
         badge.alignment = .right
         badge.setContentCompressionResistancePriority(.required, for: .horizontal)
         textField = title
-        imageView = icon
+        imageView = icon.image
         for view in [icon, title, detail, badge] { view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view) }
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 34), icon.heightAnchor.constraint(equalToConstant: 34),
-            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 14),
+            icon.widthAnchor.constraint(equalToConstant: 46), icon.heightAnchor.constraint(equalToConstant: 46),
+            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
             title.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             title.trailingAnchor.constraint(lessThanOrEqualTo: badge.leadingAnchor, constant: -12),
             detail.leadingAnchor.constraint(equalTo: title.leadingAnchor),
@@ -113,6 +149,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let spinner = NSProgressIndicator()
     private var emptyStack: NSStackView!
     private var all: [WindowItem] = []
+    private let background = PanelBackground()
     private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
     private let groupButton = ProductButton("按应用分组", kind: .quiet)
     private var list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
@@ -120,6 +157,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var windowIndex = WindowSearch()
     private let indexing = DispatchQueue(label: "dongx.windowswitch.search", qos: .userInitiated)
     private var pendingIndex: UUID?
+    private var appearance = PanelAppearance()
     private var pinned = false
     private var collapsed = Set<String>()
     private var grouped = UserDefaults.standard.bool(forKey: "groupSearchResults")
@@ -156,12 +194,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.delegate = self
         panel.isReleasedWhenClosed = false
-        // Let AppKit own the window silhouette. A full opaque surface avoids
-        // the transparent corner cutouts of the old borderless layer mask.
-        let material = SurfaceView()
-        material.fill = .windowBackgroundColor
-        material.radius = 0
-        panel.contentView = material
+        panel.contentView = background
+        let material = background.surface
+        background.apply(appearance, to: panel)
         let brand = ProductStyle.symbol("rectangle.on.rectangle", size: 16)
         brand.widthAnchor.constraint(equalToConstant: 20).isActive = true
         brand.heightAnchor.constraint(equalToConstant: 20).isActive = true
@@ -304,6 +339,13 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if !wasVisible {
             let front = NSWorkspace.shared.frontmostApplication
             previousApplication = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
+            let current = PanelAppearance()
+            if appearance.magnify != current.magnify {
+                list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
+                table.reloadData()
+            }
+            appearance = current
+            background.apply(appearance, to: panel)
             pinned = searching
             collapsed.removeAll()
             search.stringValue = ""
@@ -511,6 +553,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func beginFocusHandoff(onRelease: ((String) -> Void)? = nil) -> () -> Void {
         guard panel.isVisible else { return {} }
         closing = true
+        resetHover()
         spinner.stopAnimation(nil)
         stopMonitoringOutsideClicks()
         panel.ignoresMouseEvents = true
@@ -527,9 +570,16 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return { release("target_fronted") }
     }
 
+    private func resetHover() {
+        table.enumerateAvailableRowViews { view, _ in
+            (view as? WindowRow)?.setHovered(false, animated: false)
+        }
+    }
+
     func hide(restoreFocus: Bool = false) {
         presentationID = UUID()
         closing = true
+        resetHover()
         spinner.stopAnimation(nil)
         stopMonitoringOutsideClicks()
         if panel.isVisible { panel.orderOut(nil) }
@@ -646,7 +696,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             let identifier = NSUserInterfaceItemIdentifier("WindowCell")
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)
             cell.identifier = identifier
-            cell.icon.image = item.application.icon
+            cell.magnifies = appearance.magnify
+            cell.icon.magnify(false, animated: false)
+            cell.icon.image.image = item.application.icon
             highlight(cell.title, text: item.title, ranges: item.match.title)
             highlight(cell.detail, text: item.detail, ranges: item.match.detail)
             cell.badge.stringValue = item.badge

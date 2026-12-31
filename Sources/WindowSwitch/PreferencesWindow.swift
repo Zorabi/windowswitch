@@ -55,6 +55,11 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
     private let statisticsReopens = ProductStyle.label("0", size: 14, weight: .medium)
     private let statisticsSince = ProductStyle.label("", size: 11, color: .secondaryLabelColor)
     private var statisticsSheet: ProductSheet?
+    private let transparencyLabel: NSTextField = {
+        let label = ProductStyle.label("", size: 12, color: .secondaryLabelColor)
+        label.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        return label
+    }()
 
     init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
@@ -302,14 +307,53 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
                 self?.onCommitModeChange?(index == 1)
             }
         let browse = ProductButton("打开窗口列表", kind: .primary) { [weak self] in self?.onSearch?() }
+        let options = PanelAppearance()
+        let slider = TransparencySlider(value: Double(options.transparency), minValue: 0, maxValue: 85,
+                                        target: self, action: #selector(changeTransparency(_:)))
+        slider.isContinuous = true
+        slider.focusRingType = .none
+        slider.setAccessibilityLabel("面板背景透明度")
+        slider.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        slider.isEnabled = options.glass
+        transparencyLabel.alignment = .right
+        transparencyLabel.stringValue = "\(options.transparency)%"
+        let glass = PreferenceSwitch("液态玻璃", enabled: options.glass) { [weak self] enabled in
+            UserDefaults.standard.set(enabled, forKey: PanelAppearance.glassKey)
+            slider.isEnabled = enabled
+            self?.transparencyLabel.textColor = enabled ? .secondaryLabelColor : .disabledControlTextColor
+        }
+        transparencyLabel.textColor = options.glass ? .secondaryLabelColor : .disabledControlTextColor
+        let hover = PreferenceSwitch("悬停放大图标", enabled: options.magnify) { enabled in
+            UserDefaults.standard.set(enabled, forKey: PanelAppearance.magnifyKey)
+        }
+        let glassDescription: String
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            glassDescription = "系统已开启“降低透明度”，面板将保持不透明。"
+        } else if #available(macOS 26.0, *) {
+            glassDescription = "调整切换面板的背景，文字和图标保持清晰。"
+        } else {
+            glassDescription = "当前系统使用磨砂玻璃背景。"
+        }
+        slider.setAccessibilityValueDescription(transparencyLabel.stringValue)
+        let transparency = ProductStyle.stack([slider, transparencyLabel], vertical: false, spacing: 8)
         let bottom = ProductStyle.stack([
-            ProductStyle.label("在菜单栏点击窗序图标，也可以搜索窗口或暂停切换。", size: 12, color: .secondaryLabelColor), browse
-        ], vertical: false, spacing: 20)
+            ProductStyle.label("固定搜索支持多词、拼音和首字母，按 ⌘G 切换应用分组。", size: 12, color: .secondaryLabelColor), browse
+        ], vertical: false, spacing: 12)
         return fit(ProductStyle.stack([
-            card([status]),
-            card([shortcutRow, divider(), row("切换方式", "回车确认时，无需一直按住修饰键。", control: confirmation), divider(), row("外观", "选择适合当前环境的界面。", control: appearance)]),
+            card([status, divider(), shortcutRow, row("切换方式", "回车确认时，无需一直按住修饰键。", control: confirmation)], spacing: 12),
+            card([row("外观", "", control: appearance), divider(),
+                  row("液态玻璃", glassDescription, control: glass),
+                  row("背景透明度", "", control: transparency),
+                  row("悬停放大图标", "只放大鼠标经过的图标，不改变键盘选择。", control: hover)], spacing: 11),
             bottom
-        ], spacing: 18))
+        ], spacing: 14))
+    }
+
+    @objc private func changeTransparency(_ sender: NSSlider) {
+        let value = Int(sender.doubleValue.rounded())
+        transparencyLabel.stringValue = "\(value)%"
+        sender.setAccessibilityValueDescription("\(value)%")
+        UserDefaults.standard.set(value, forKey: PanelAppearance.transparencyKey)
     }
 
     private func shortcutsPage() -> NSStackView {

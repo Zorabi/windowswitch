@@ -220,3 +220,34 @@ final class ChoicePicker: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
+
+/// Native controls retain keyboard access and use a soft fill to indicate focus.
+final class PreferenceSwitch: NSSwitch {
+    private let change: (Bool) -> Void
+
+    init(_ label: String, enabled: Bool, change: @escaping (Bool) -> Void) {
+        self.change = change
+        super.init(frame: .zero)
+        focusRingType = .none
+        setAccessibilityLabel(label)
+        state = enabled ? .on : .off
+        target = self
+        action = #selector(changed)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func changed() { change(state == .on) }
+    override func becomeFirstResponder() -> Bool { defer { needsDisplay = true }; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { defer { needsDisplay = true }; return super.resignFirstResponder() }
+    override func draw(_ dirtyRect: NSRect) {
+        if window?.firstResponder === self {
+            ProductStyle.accent.withAlphaComponent(0.15).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
+final class TransparencySlider: NSSlider {
+    override func becomeFirstResponder() -> Bool { defer { trackFillColor = ProductStyle.accent }; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { defer { trackFillColor = nil }; return super.resignFirstResponder() }
+}

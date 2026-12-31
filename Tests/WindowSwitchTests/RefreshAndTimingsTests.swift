@@ -66,4 +66,18 @@ final class RefreshAndTimingsTests: XCTestCase {
         XCTAssertEqual(loaded.timings?.focus.samples, [80])
         XCTAssertEqual(loaded.automaticReturns, 1)
     }
+
+    func testEffectsUseConservativeBoundedDefaults() throws {
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let initial = PanelAppearance(defaults: prefs)
+        XCTAssertFalse(initial.glass)
+        XCTAssertTrue(initial.magnify)
+        XCTAssertEqual(initial.transparency, 60)
+        prefs.set(-10, forKey: PanelAppearance.transparencyKey)
+        XCTAssertEqual(PanelAppearance(defaults: prefs).transparency, 0)
+        prefs.set(101, forKey: PanelAppearance.transparencyKey)
+        XCTAssertEqual(PanelAppearance(defaults: prefs).transparency, 85)
+    }
 }
