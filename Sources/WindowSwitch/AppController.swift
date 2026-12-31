@@ -84,6 +84,7 @@ final class AppController: NSObject {
         switcher.onWillActivate = { [weak self] in self?.preferences?.suspendIfInBackground() }
         switcher.onDidHide = { [weak self] in self?.preferences?.restoreAfterSwitcher() }
         switcher.onSelect = { [weak self] item in self?.focus(item) }
+        switcher.onTabFocused = { [weak self] in self?.cancel(restoreFocus: false) }
         switcher.onCancel = { [weak self] in self?.cancel() }
         switcher.onSearch = { [weak self] in
             guard let self else { return }

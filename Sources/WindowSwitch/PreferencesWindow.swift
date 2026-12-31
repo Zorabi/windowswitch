@@ -9,7 +9,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
         var title: String { ["通用", "快捷键", "应用过滤", "权限与隐私", "使用统计", "关于窗序"][rawValue] }
         var symbol: String { ["slider.horizontal.3", "keyboard", "line.3.horizontal.decrease.circle", "hand.raised", "chart.bar", "info.circle"][rawValue] }
         var subtitle: String {
-            ["以窗口为单位，保持你的工作节奏。", "熟悉的操作，由你定义。", "决定哪些应用和重开入口参与切换。", "只为切换窗口，使用必要的权限。", "查看切换次数与处理耗时，仅保存在本机。", "让每个窗口，各归其位。"][rawValue]
+            ["以窗口为单位，保持你的工作节奏。", "熟悉的操作，由你定义。", "决定哪些应用和重开入口参与切换。", "管理辅助功能与可选的浏览器自动化访问。", "查看切换次数与处理耗时，仅保存在本机。", "让每个窗口，各归其位。"][rawValue]
         }
     }
     var onFiltersChanged: (() -> Void)?
@@ -486,7 +486,7 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             divider(),
             section("arrow.uturn.backward", "自动返回", "⌘W 关闭最后一个可见窗口后，自动回到最近使用的其他可见窗口。成功与失败分别计数。失败指已发起交接但未成功或未获确认；取消不计入。"),
             divider(),
-            section("stopwatch", "处理耗时", "从确认切换到收到结果，包含焦点校验。重开以请求返回或主窗口确认成功为准。"),
+            section("stopwatch", "处理耗时", "从确认切换到收到结果，包含焦点校验。重开以请求返回或主窗口确认成功为准。标签页切换单独处理，不计入统计。"),
             divider(),
             section("chart.bar", "P95 与分段耗时", "各项最近最多 100 个样本中，至少 95% 的耗时不超过此值。面板唤出从按键计到显示调用返回，未测量出帧。应用激活和焦点确认都从确认切换起算，不能相加。没有样本时显示横线。")
         ], spacing: 12)
@@ -631,14 +631,25 @@ final class PreferencesWindow: NSWindowController, NSWindowDelegate {
             symbol.widthAnchor.constraint(equalToConstant: 26).isActive = true
             return ProductStyle.stack([symbol, ProductStyle.stack([ProductStyle.label(title, size: 13, weight: .medium), ProductStyle.label(detail, size: 12, color: .secondaryLabelColor)], spacing: 5)], vertical: false, spacing: 12)
         }
+        let browsers = TabBrowser.allCases.map { browser -> NSView in
+            let toggle = PreferenceSwitch("搜索" + browser.name + "标签页", enabled: browser.enabled) { enabled in
+                UserDefaults.standard.set(enabled, forKey: browser.preference)
+            }
+            return row(browser.name, "", control: toggle)
+        }
+        let tabs = card([
+            ProductStyle.label("浏览器标签页搜索", size: 14, weight: .semibold),
+            ProductStyle.label("开启后在固定搜索中按 ⌘T，首次访问需允许自动化。仅读取已运行浏览器的标签标题和网址，可能包含私密窗口。", size: 12, color: .secondaryLabelColor),
+            divider()
+        ] + browsers, spacing: 10)
         return fit(ProductStyle.stack([
             card([permission]),
+            tabs,
             card([
-                privacyRow("rectangle.slash", "无需屏幕录制", "使用窗口名称与应用图标，不截取屏幕画面。"), divider(),
-                privacyRow("internaldrive", "数据保留在本机", "不上传窗口信息；诊断记录不包含窗口标题或聊天内容。"), divider(),
-                privacyRow("cursorarrow.click", "由操作触发焦点交接", "选择窗口或关闭最后一个可见窗口后，窗序按切换规则聚焦目标。")
-            ])
-        ], spacing: 18))
+                privacyRow("rectangle.slash", "无需屏幕录制", "只读取窗口信息和已启用的浏览器标签，不截取屏幕。"), divider(),
+                privacyRow("internaldrive", "数据保留在本机", "不上传窗口或标签信息，不将标题、网址与搜索内容写入诊断记录。")
+            ], spacing: 12)
+        ], spacing: 14))
     }
 
     private func aboutPage() -> NSStackView {

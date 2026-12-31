@@ -1,2 +1,3 @@
 "CFBundleName" = "窗序";
 "CFBundleDisplayName" = "窗序";
+"NSAppleEventsUsageDescription" = "Read titles and URLs from selected browsers when you search tabs and switch to the tab you select.";

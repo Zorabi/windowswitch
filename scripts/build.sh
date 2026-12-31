@@ -13,7 +13,7 @@ cp "$bin_dir/WindowSwitch" "$app/Contents/MacOS/WindowSwitch"
 swift scripts/make-icon.swift build/WindowSwitch.iconset Assets/AppIcon.png
 iconutil -c icns build/WindowSwitch.iconset -o "$app/Contents/Resources/AppIcon.icns"
 identity="$(cat Config/signing-fingerprint.txt)"
-codesign --force --sign "$identity" --identifier dongx.windowswitch --options runtime --timestamp=none "$app"
+codesign --force --sign "$identity" --identifier dongx.windowswitch --options runtime --entitlements Config/WindowSwitch.entitlements --timestamp=none "$app"
 codesign --verify --strict --verbose=2 "$app"
 codesign --display --requirements - "$app" > build/designated-requirement.txt 2>&1
 python3 - <<'PY'

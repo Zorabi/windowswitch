@@ -132,6 +132,7 @@ private final class WindowCell: NSTableCellView {
 
 final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
     var onSelect: ((WindowItem) -> Void)?
+    var onTabFocused: (() -> Void)?
     var onCancel: (() -> Void)?
     var onSearch: (() -> Void)?
     var onWillActivate: (() -> Void)?
@@ -152,13 +153,22 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let background = PanelBackground()
     private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
     private let groupButton = ProductButton("按应用分组", kind: .quiet)
+    private let tabButton = ProductButton("浏览器标签", kind: .quiet)
+    private let browser: BrowserTabProviding
     private var list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
     private var windows: [SwitcherEntry] = []
+    private var tabs: [SwitcherEntry] = []
     private var windowIndex = WindowSearch()
+    private var tabIndex = WindowSearch()
     private let indexing = DispatchQueue(label: "dongx.windowswitch.search", qos: .userInitiated)
     private var pendingIndex: UUID?
     private var appearance = PanelAppearance()
     private var pinned = false
+    private var showTabs = false
+    private var tabsLoading = false
+    private var tabMessage: String?
+    private var savedWindowKey: String?
+    private var savedWindowGroups = Set<String>()
     private var collapsed = Set<String>()
     private var grouped = UserDefaults.standard.bool(forKey: "groupSearchResults")
     private var selectedRow: SwitcherRow? {
@@ -171,11 +181,12 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var presentationID = UUID()
     private var previousApplication: NSRunningApplication?
     var selected: WindowItem? {
-        if case .entry(let entry) = selectedRow { return entry.target }
+        if case .entry(let entry) = selectedRow, case .window(let item) = entry.target { return item }
         return nil
     }
 
-    override init() {
+    init(browser: BrowserTabProviding = BrowserTabService()) {
+        self.browser = browser
         panel = SwitchPanel(contentRect: NSRect(x: 0, y: 0, width: 700, height: 548), styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.title = "窗序 · 窗口切换"
@@ -257,14 +268,16 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             clearSearch.widthAnchor.constraint(equalToConstant: 26),
             clearSearch.heightAnchor.constraint(equalToConstant: 26)
         ])
-        for button in [groupButton] {
+        for button in [groupButton, tabButton] {
             button.font = .systemFont(ofSize: 12, weight: .medium)
             button.heightAnchor.constraint(equalToConstant: 28).isActive = true
             button.isHidden = true
         }
         groupButton.toolTip = "切换应用分组 (⌘G)"
         groupButton.onPress = { [weak self] in self?.toggleGrouping() }
-        let actions = ProductStyle.stack([groupButton], vertical: false, spacing: 6)
+        tabButton.toolTip = "切换窗口与浏览器标签页 (⌘T)"
+        tabButton.onPress = { [weak self] in self?.toggleTabs() }
+        let actions = ProductStyle.stack([tabButton, groupButton], vertical: false, spacing: 6)
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -347,6 +360,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             appearance = current
             background.apply(appearance, to: panel)
             pinned = searching
+            savedWindowKey = nil
+            savedWindowGroups.removeAll()
             collapsed.removeAll()
             search.stringValue = ""
         } else if searching { pinned = true }
@@ -401,6 +416,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                 if self.pinned, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
                     switch event.keyCode {
                     case 5: self.toggleGrouping(); return nil
+                    case 17 where !self.tabButton.isHidden: self.toggleTabs(); return nil
+                    case 15 where self.showTabs: self.loadTabs(); return nil
                     case 33 where self.grouped, 30 where self.grouped:
                         if let row = self.selectedRow { self.setCollapsed(event.keyCode == 33, group: row.group) }
                         return nil
@@ -425,7 +442,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     func updateItems(_ items: [WindowItem]) {
         guard panel.isVisible, !closing else { return }
-        var selectedKey = selectedRow?.key
+        var selectedKey = showTabs ? savedWindowKey : selectedRow?.key
         let refreshed = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         var usedKeys = Set<String>()
         // Refresh metadata and remove closed entries without changing this
@@ -445,7 +462,8 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             a.key == b.key && a.title == b.title && a.detail == b.detail && a.badge == b.badge
         }
         windows = updated
-        if !same { applyFilter(index: max(0, table.selectedRow), preserving: selectedKey) }
+        if showTabs { savedWindowKey = selectedKey }
+        else if !same { applyFilter(index: max(0, table.selectedRow), preserving: selectedKey) }
         else {
             // A fresh AX reference can replace a visually identical row.
             let byKey = Dictionary(windows.map { ($0.key, $0.target) }, uniquingKeysWith: { first, _ in first })
@@ -519,7 +537,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             DispatchQueue.main.async { [weak self, index] in
                 guard let self, self.pendingIndex == task else { return }
                 self.windowIndex = index
-                if self.panel.isVisible, !self.closing, !self.search.stringValue.isEmpty {
+                if self.panel.isVisible, !self.closing, !self.showTabs, !self.search.stringValue.isEmpty {
                     self.applyFilter(index: 0, preserving: self.selectedRow?.key)
                 }
             }
@@ -529,6 +547,17 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private func updateControls() {
         groupButton.isHidden = !pinned
         groupButton.selected = grouped
+        tabButton.isHidden = !pinned || !TabBrowser.allCases.contains(where: \.enabled)
+        tabButton.title = showTabs ? "返回窗口" : "浏览器标签"
+        tabButton.selected = showTabs
+        tabButton.isEnabled = !loading
+        heading.stringValue = showTabs ? "切换标签页" : "切换窗口"
+        table.setAccessibilityLabel(showTabs ? "浏览器标签页" : "可切换的窗口")
+        let prompt = showTabs ? "搜索网页标题、域名或浏览器" : "搜索窗口或应用"
+        search.placeholderAttributedString = NSAttributedString(string: prompt, attributes: [
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        search.setAccessibilityLabel(prompt)
     }
 
     private func toggleGrouping() {
@@ -546,6 +575,59 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let row = list.rows.firstIndex { $0.group == group } ?? 0
         applyFilter(index: row)
         panel.makeFirstResponder(search)
+    }
+
+    private func toggleTabs() {
+        guard pinned, !loading else { return }
+        if showTabs {
+            leaveTabs()
+            updateControls()
+            applyFilter(index: 0, preserving: savedWindowKey)
+            footer.stringValue = "直接键入搜索    Tab / ↑ ↓ 选择    ↩ 切换    Esc 取消"
+        } else {
+            savedWindowKey = selectedRow?.key
+            savedWindowGroups = collapsed
+            collapsed.removeAll()
+            showTabs = true
+            updateControls()
+            loadTabs()
+        }
+        panel.makeFirstResponder(search)
+    }
+
+    private func leaveTabs() {
+        guard showTabs else { return }
+        collapsed = savedWindowGroups
+        savedWindowGroups.removeAll()
+        browser.cancel()
+        tabs.removeAll()
+        tabIndex = WindowSearch()
+        tabsLoading = false
+        tabMessage = nil
+        showTabs = false
+    }
+
+    private func loadTabs() {
+        guard showTabs else { return }
+        let previous = selectedRow
+        tabsLoading = true
+        tabs.removeAll()
+        tabMessage = nil
+        applyFilter(index: 0)
+        footer.stringValue = "⌘T 返回窗口    ⌘R 刷新    ↩ 切换    Esc 取消"
+        browser.load { [weak self] results, index, issue in
+            guard let self, self.showTabs, !self.closing else { return }
+            self.tabsLoading = false
+            self.tabMessage = issue
+            self.tabs = results.map(SwitcherEntry.init)
+            self.tabIndex = index
+            if let issue { self.footer.stringValue = issue + "    ⌘R 刷新" }
+            var key = previous?.key
+            if case .entry(let entry) = previous, case .tab(let tab) = entry.target {
+                key = tab.replacement(in: results)?.key
+            }
+            self.applyFilter(index: 0, preserving: key)
+        }
     }
 
     /// Remove the panel immediately; defer presentation cleanup until the target fronts.
@@ -580,6 +662,11 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         presentationID = UUID()
         closing = true
         resetHover()
+        if showTabs {
+            leaveTabs()
+            list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
+            table.reloadData()
+        }
         spinner.stopAnimation(nil)
         stopMonitoringOutsideClicks()
         if panel.isVisible { panel.orderOut(nil) }
@@ -602,11 +689,20 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func commit() {
-        guard let row = selectedRow, !loading, !closing else { return }
+        guard let row = selectedRow, !loading, !closing, !tabsLoading else { return }
         switch row {
         case .header(let group, _, _, let folded): setCollapsed(!folded, group: group)
         case .entry(let entry):
-            onSelect?(entry.target)
+            switch entry.target {
+            case .window(let item): onSelect?(item)
+            case .tab(let tab):
+                footer.stringValue = "正在切换标签页…"
+                browser.focus(tab) { [weak self] error in
+                    guard let self, self.showTabs, !self.closing else { return }
+                    if let error { self.footer.stringValue = error + "    ⌘R 刷新" }
+                    else { self.onTabFocused?() }
+                }
+            }
         }
     }
 
@@ -616,6 +712,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func queryChanged() {
+        savedWindowGroups.removeAll()
         collapsed.removeAll()
         applyFilter(index: 0)
     }
@@ -634,11 +731,11 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func applyFilter(index: Int, preserving key: String? = nil) {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let order = query.isEmpty ? "按最近使用排序" : "按匹配程度排序"
+        let order = query.isEmpty ? (showTabs ? "已打开的标签页" : "按最近使用排序") : "按匹配程度排序"
         let caption = pinned && grouped ? "按应用分组    ⌘[ 收起    ⌘] 展开" : order
         if section.stringValue != caption { section.stringValue = caption }
         let previous = list
-        list = SwitcherList(entries: windows, query: query, index: windowIndex,
+        list = SwitcherList(entries: showTabs ? tabs : windows, query: query, index: showTabs ? tabIndex : windowIndex,
                             grouped: pinned && grouped, collapsed: collapsed)
         if previous.rows.elementsEqual(list.rows, by: { $0.key == $1.key }) {
             let changed = IndexSet(list.rows.indices.filter { !list.rows[$0].sameAppearance(as: previous.rows[$0]) })
@@ -651,16 +748,17 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if frame.height != height {
             panel.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: panel.isVisible)
         }
-        count.stringValue = loading ? "读取中" : "共 \(list.count) 项"
+        count.stringValue = loading || tabsLoading ? "读取中" : "共 \(list.count) 项"
         emptyStack.isHidden = !list.rows.isEmpty
-        if loading {
+        if loading || tabsLoading {
             spinner.startAnimation(nil)
-            empty.stringValue = "正在整理窗口"
-            emptyDetail.stringValue = "马上就好…"
+            empty.stringValue = showTabs ? "正在读取标签页" : "正在整理窗口"
+            emptyDetail.stringValue = showTabs ? "首次使用时请允许浏览器自动化访问。" : "马上就好…"
         } else {
             spinner.stopAnimation(nil)
-            empty.stringValue = (query.isEmpty ? "暂无可切换的窗口" : "没有匹配的窗口")
-            emptyDetail.stringValue = query.isEmpty ? "打开一个应用窗口，然后再试一次。" : "试试应用名称、标题或拼音首字母。"
+            empty.stringValue = showTabs ? "没有匹配的标签页" : (query.isEmpty ? "暂无可切换的窗口" : "没有匹配的窗口")
+            emptyDetail.stringValue = showTabs ? (tabMessage ?? "试试其他关键词，或按 ⌘R 刷新。")
+                : (query.isEmpty ? "打开一个应用窗口，然后再试一次。" : "试试应用名称、标题或拼音首字母。")
         }
         if let row = list.selection(preserving: key, fallback: index) {
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }

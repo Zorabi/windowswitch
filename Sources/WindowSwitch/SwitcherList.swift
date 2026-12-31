@@ -3,7 +3,12 @@
 import AppKit
 
 struct SwitcherEntry {
-    var target: WindowItem
+    enum Target {
+        case window(WindowItem)
+        case tab(BrowserTab)
+    }
+
+    var target: Target
     let key: String
     let application: NSRunningApplication
     let title: String
@@ -15,7 +20,7 @@ struct SwitcherEntry {
     var match = SearchMatch()
 
     init(_ item: WindowItem, suffix: String = "") {
-        target = item
+        target = .window(item)
         key = item.key
         application = item.application
         appName = item.appName
@@ -24,6 +29,18 @@ struct SwitcherEntry {
         searchableDetail = item.isApplicationEntry && !item.isLocalSettings ? item.policy.applicationEntryDetail : item.appName
         detail = searchableDetail + suffix
         badge = item.isApplicationEntry ? "重新打开" : (item.minimized ? "已最小化" : "")
+    }
+
+    init(_ tab: BrowserTab) {
+        target = .tab(tab)
+        key = tab.key
+        application = tab.application
+        appName = tab.browser.name
+        group = tab.browser.rawValue
+        title = tab.title
+        detail = tab.detail
+        searchableDetail = detail
+        badge = "标签页"
     }
 
     static func windows(_ items: [WindowItem]) -> [SwitcherEntry] {
