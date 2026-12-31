@@ -28,6 +28,38 @@ private final class WindowRow: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 }
 
+private final class GroupCell: NSTableCellView {
+    private let arrow = ProductStyle.symbol("chevron.down", size: 11, color: .secondaryLabelColor)
+    private let name = ProductStyle.label("", size: 12, weight: .semibold, color: .secondaryLabelColor)
+    private let count = ProductStyle.label("", size: 11, weight: .medium, color: .secondaryLabelColor)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        name.maximumNumberOfLines = 1
+        name.lineBreakMode = .byTruncatingTail
+        count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let stack = ProductStyle.stack([arrow, name, count], vertical: false, spacing: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            arrow.widthAnchor.constraint(equalToConstant: 14),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(name: String, count: Int, collapsed: Bool) {
+        arrow.image = NSImage(systemSymbolName: collapsed ? "chevron.right" : "chevron.down", accessibilityDescription: nil)
+        self.name.stringValue = name
+        self.count.stringValue = "\(count)"
+        setAccessibilityLabel("\(name)，\(count) 项，" + (collapsed ? "已收起" : "已展开"))
+    }
+}
+
 private final class WindowCell: NSTableCellView {
     let icon = NSImageView()
     let title = ProductStyle.label("", size: 14, weight: .medium)
@@ -82,12 +114,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var emptyStack: NSStackView!
     private var all: [WindowItem] = []
     private let section = ProductStyle.label("按最近使用排序", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private let groupButton = ProductButton("按应用分组", kind: .quiet)
     private var list = SwitcherList(entries: [], query: "", index: WindowSearch(), grouped: false, collapsed: [])
     private var windows: [SwitcherEntry] = []
     private var windowIndex = WindowSearch()
     private let indexing = DispatchQueue(label: "dongx.windowswitch.search", qos: .userInitiated)
     private var pendingIndex: UUID?
     private var pinned = false
+    private var collapsed = Set<String>()
+    private var grouped = UserDefaults.standard.bool(forKey: "groupSearchResults")
     private var selectedRow: SwitcherRow? {
         list.rows.indices.contains(table.selectedRow) ? list.rows[table.selectedRow] : nil
     }
@@ -187,6 +222,14 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             clearSearch.widthAnchor.constraint(equalToConstant: 26),
             clearSearch.heightAnchor.constraint(equalToConstant: 26)
         ])
+        for button in [groupButton] {
+            button.font = .systemFont(ofSize: 12, weight: .medium)
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            button.isHidden = true
+        }
+        groupButton.toolTip = "切换应用分组 (⌘G)"
+        groupButton.onPress = { [weak self] in self?.toggleGrouping() }
+        let actions = ProductStyle.stack([groupButton], vertical: false, spacing: 6)
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -215,7 +258,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         emptyStack.alignment = .centerX
         let separator = NSBox()
         separator.boxType = .separator
-        for view in [header, count, searchSurface, section, scroll, separator, footer, emptyStack!] {
+        for view in [header, count, actions, searchSurface, section, scroll, separator, footer, emptyStack!] {
             view.translatesAutoresizingMaskIntoConstraints = false
             material.addSubview(view)
         }
@@ -226,6 +269,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             header.heightAnchor.constraint(equalToConstant: 28),
             header.trailingAnchor.constraint(lessThanOrEqualTo: count.leadingAnchor, constant: -24),
             count.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+            actions.trailingAnchor.constraint(equalTo: count.leadingAnchor, constant: -12),
+            actions.leadingAnchor.constraint(greaterThanOrEqualTo: header.trailingAnchor, constant: 12),
+            actions.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             count.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             searchSurface.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 24),
             searchSurface.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -24),
@@ -259,8 +305,10 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             let front = NSWorkspace.shared.frontmostApplication
             previousApplication = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
             pinned = searching
+            collapsed.removeAll()
             search.stringValue = ""
         } else if searching { pinned = true }
+        updateControls()
         all = items
         windows = SwitcherEntry.windows(items)
         applyFilter(index: index)
@@ -308,6 +356,15 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                     return nil
                 }
                 if (self.search.currentEditor() as? NSTextView)?.hasMarkedText() == true { return event }
+                if self.pinned, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
+                    switch event.keyCode {
+                    case 5: self.toggleGrouping(); return nil
+                    case 33 where self.grouped, 30 where self.grouped:
+                        if let row = self.selectedRow { self.setCollapsed(event.keyCode == 33, group: row.group) }
+                        return nil
+                    default: break
+                    }
+                }
                 switch event.keyCode {
                 case 53: self.onCancel?(); return nil
                 case 36: self.commit(); return nil
@@ -403,7 +460,9 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         onSearch?()
         guard !pinned else { return }
         pinned = true
+        updateControls()
         prepareWindowIndex()
+        if grouped { applyFilter(index: 0, preserving: selectedRow?.key) }
         footer.stringValue = "直接键入搜索    Tab / ↑ ↓ 选择    ↩ 切换    Esc 取消"
     }
 
@@ -423,6 +482,28 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                 }
             }
         }
+    }
+
+    private func updateControls() {
+        groupButton.isHidden = !pinned
+        groupButton.selected = grouped
+    }
+
+    private func toggleGrouping() {
+        guard pinned else { return }
+        grouped.toggle()
+        UserDefaults.standard.set(grouped, forKey: "groupSearchResults")
+        updateControls()
+        applyFilter(index: 0, preserving: selectedRow?.key)
+        panel.makeFirstResponder(search)
+    }
+
+    private func setCollapsed(_ fold: Bool, group: String) {
+        guard collapsed.contains(group) != fold else { return }
+        if fold { collapsed.insert(group) } else { collapsed.remove(group) }
+        let row = list.rows.firstIndex { $0.group == group } ?? 0
+        applyFilter(index: row)
+        panel.makeFirstResponder(search)
     }
 
     /// Remove the panel immediately; defer presentation cleanup until the target fronts.
@@ -470,7 +551,14 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         table.scrollRowToVisible(row)
     }
 
-    func commit() { if let selected, !loading, !closing { onSelect?(selected) } }
+    func commit() {
+        guard let row = selectedRow, !loading, !closing else { return }
+        switch row {
+        case .header(let group, _, _, let folded): setCollapsed(!folded, group: group)
+        case .entry(let entry):
+            onSelect?(entry.target)
+        }
+    }
 
     func controlTextDidChange(_ obj: Notification) {
         pinSearch()
@@ -478,6 +566,7 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func queryChanged() {
+        collapsed.removeAll()
         applyFilter(index: 0)
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -495,11 +584,12 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func applyFilter(index: Int, preserving key: String? = nil) {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let caption = query.isEmpty ? "按最近使用排序" : "按匹配程度排序"
+        let order = query.isEmpty ? "按最近使用排序" : "按匹配程度排序"
+        let caption = pinned && grouped ? "按应用分组    ⌘[ 收起    ⌘] 展开" : order
         if section.stringValue != caption { section.stringValue = caption }
         let previous = list
         list = SwitcherList(entries: windows, query: query, index: windowIndex,
-                            grouped: false, collapsed: [])
+                            grouped: pinned && grouped, collapsed: collapsed)
         if previous.rows.elementsEqual(list.rows, by: { $0.key == $1.key }) {
             let changed = IndexSet(list.rows.indices.filter { !list.rows[$0].sameAppearance(as: previous.rows[$0]) })
             if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)) }
@@ -546,7 +636,12 @@ final class SwitcherPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard list.rows.indices.contains(row) else { return nil }
         switch list.rows[row] {
-        case .header: return nil
+        case .header(_, let name, let count, let collapsed):
+            let identifier = NSUserInterfaceItemIdentifier("GroupCell")
+            let header = tableView.makeView(withIdentifier: identifier, owner: self) as? GroupCell ?? GroupCell(frame: .zero)
+            header.identifier = identifier
+            header.update(name: name, count: count, collapsed: collapsed)
+            return header
         case .entry(let item):
             let identifier = NSUserInterfaceItemIdentifier("WindowCell")
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? WindowCell ?? WindowCell(frame: .zero)

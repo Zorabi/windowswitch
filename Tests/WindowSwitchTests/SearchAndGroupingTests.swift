@@ -55,4 +55,25 @@ final class SearchAndGroupingTests: XCTestCase {
         let list = SwitcherList(entries: entries, query: " work  plan ", index: .init(), grouped: false, collapsed: [])
         XCTAssertEqual(list.rows.map(\.key), ["w2", "w1"])
     }
+
+    func testGroupsFoldWithoutChangingCountsAndNavigationSkipsExpandedHeaders() throws {
+        let items = [window("编辑器", "A", id: 1), window("编辑器", "B", id: 2)]
+        let entries = SwitcherEntry.windows(items)
+        let id = entries[0].group
+        let open = SwitcherList(entries: entries, query: "", index: .init(), grouped: true, collapsed: [])
+        XCTAssertEqual(open.rows.map(\.key), ["group:" + id, "w1", "w2"])
+        XCTAssertEqual(open.selection(preserving: nil, fallback: 0), 1)
+        XCTAssertEqual(open.selection(preserving: "w2", fallback: 0), 2)
+        XCTAssertEqual(open.next(from: -1, reverse: true), 2)
+        XCTAssertEqual(open.next(from: -1, reverse: false), 1)
+        XCTAssertEqual(open.next(from: 1, reverse: true), 2)
+        XCTAssertEqual(open.next(from: 2, reverse: false), 1)
+        let closed = SwitcherList(entries: entries, query: "", index: .init(), grouped: true, collapsed: [id])
+        XCTAssertEqual(closed.count, 2)
+        XCTAssertEqual(closed.rows.count, 1)
+        XCTAssertEqual(closed.next(from: 0, reverse: false), 0)
+        let filtered = SwitcherList(entries: entries, query: "C", index: .init(), grouped: true, collapsed: [])
+        XCTAssertNil(filtered.selection(preserving: "w2", fallback: 0))
+        XCTAssertNil(filtered.next(from: -1, reverse: true))
+    }
 }
